@@ -35,8 +35,9 @@ same way, and so did a quarantine row that could not be written.
   an error, a panic and a dropped future, and costs the executor nothing: only
   the offset is noted.
 - The next turn goes back to every owed record before it receives anything, by a
-  seek to its topic, partition and offset. The client may answer late, so this
-  runs on a blocking thread of the runtime and can be given up by a shutdown.
+  seek to its topic, partition and offset. The client may answer late, so it is
+  asked on one short-lived thread outside the runtime: a shutdown gives the wait
+  up, and neither the executor nor the end of the runtime waits for that thread.
 - Nothing is asked of the broker and the group does not rebalance, so the other
   members are not disturbed.
 - If the partition was taken away meanwhile, nothing is owed any more: its next

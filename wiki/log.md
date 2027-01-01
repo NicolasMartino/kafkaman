@@ -6573,3 +6573,15 @@ note now says so, and how an operator frees a partition that does wait.
 
 Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
 `wiki/log.md`.
+
+## [2027-01-01] update | a client that does not answer no longer holds up the host's end
+
+Going back ran on a blocking thread of the runtime. The seek is bounded, but the
+question whether the partition is still held is not, and neither is closing the
+client, which could fall to that thread. A runtime waits for its blocking threads
+when it ends, so a client that did not answer could have kept the host from
+ending. Going back now runs on a thread outside the runtime, one at a time.
+`a_runtime_ends_while_going_back_is_still_blocked` in `client.rs` shows it.
+
+Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
+`wiki/log.md`.

@@ -1,12 +1,13 @@
 //! The Kafka client of an ingester, and the records it still has to go back to.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::Offset;
+use tokio::sync::oneshot;
 
 #[cfg(feature = "internal-hooks")]
 use crate::hooks::SeekObserver;
@@ -23,9 +24,9 @@ pub(crate) struct Client {
     pub(crate) consumer: StreamConsumer,
     /// The offset to go back to, by partition.
     owed: Mutex<BTreeMap<Partition, i64>>,
-    /// Held while going back. A caller who stops waiting leaves its thread at
-    /// it, and the next caller's must not overtake that one.
-    going_back: Mutex<()>,
+    /// Held by the thread that goes back. A caller who stops waiting leaves its
+    /// thread at it; the next one waits for that thread and starts no second.
+    going_back: Arc<tokio::sync::Mutex<()>>,
     #[cfg(feature = "internal-hooks")]
     pub(crate) seek_observer: Mutex<Option<Box<SeekObserver>>>,
 }
@@ -39,7 +40,7 @@ impl Client {
         Self {
             consumer,
             owed: Mutex::default(),
-            going_back: Mutex::default(),
+            going_back: Arc::default(),
             #[cfg(feature = "internal-hooks")]
             seek_observer: Mutex::default(),
         }
@@ -54,14 +55,41 @@ impl Client {
             .or_insert(offset);
     }
 
-    pub(crate) fn owes(&self) -> bool {
+    fn owes(&self) -> bool {
         !locked(&self.owed).is_empty()
     }
 
-    /// Go back to every record that is owed. Blocks: the client answers from a
-    /// thread of its own, which may be late.
-    pub(crate) fn go_back(&self) -> Result<()> {
-        let _one = locked(&self.going_back);
+    /// Go back to every record that is owed.
+    ///
+    /// The client answers from a thread of its own, which may be late without
+    /// any bound. So it is asked on a thread outside the runtime: one of the
+    /// runtime's blocking threads would hold up the host's shutdown until the
+    /// answer came. The same goes for closing the client, which falls to this
+    /// thread when its caller is gone.
+    pub(crate) async fn go_back(self: &Arc<Self>) -> Result<()> {
+        if !self.owes() {
+            return Ok(());
+        }
+        let alone = Arc::clone(&self.going_back).lock_owned().await;
+        let client = Arc::clone(self);
+        let (done, answer) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("kafkaman-go-back".to_owned())
+            .spawn(move || {
+                let settled = client.settle();
+                // Before the answer, so that a caller who waited is the one who
+                // holds the client.
+                drop((alone, client));
+                let _ = done.send(settled);
+            })
+            .map_err(|err| KafkaError::Seek(err.to_string()))?;
+        // Without an answer the thread panicked. What is owed stays so.
+        answer
+            .await
+            .map_err(|err| KafkaError::Seek(err.to_string()))?
+    }
+
+    fn settle(&self) -> Result<()> {
         loop {
             // Read again each time: whoever was here before may have settled it.
             let next = locked(&self.owed)
@@ -159,7 +187,7 @@ mod tests {
         client.owe(TOPIC, 0, 5);
         for _ in 0..2 {
             assert!(matches!(
-                client.go_back(),
+                client.settle(),
                 Err(Error::CannotGoBack {
                     partition: 0,
                     offset: 5,
@@ -169,7 +197,7 @@ mod tests {
             assert!(client.owes());
         }
         assign(&client, Offset::Offset(8));
-        client.go_back().unwrap();
+        client.settle().unwrap();
         assert!(!client.owes());
     }
 
@@ -177,7 +205,41 @@ mod tests {
     async fn a_partition_that_was_taken_away_owes_nothing() {
         let client = client();
         client.owe(TOPIC, 0, 5);
-        client.go_back().unwrap();
+        client.settle().unwrap();
         assert!(!client.owes());
+    }
+
+    /// A client that does not answer must cost the host nothing when it ends.
+    #[cfg(feature = "internal-hooks")]
+    #[test]
+    fn a_runtime_ends_while_going_back_is_still_blocked() {
+        let blocked = Duration::from_secs(5);
+        let host = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let begun = std::time::Instant::now();
+        let asked = host.block_on(async {
+            let client = Arc::new(client());
+            let (asked, was_asked) = std::sync::mpsc::channel();
+            *locked(&client.seek_observer) = Some(Box::new(move |_, _| {
+                let _ = asked.send(());
+                std::thread::sleep(blocked);
+                true
+            }));
+            client.owe(TOPIC, 0, 5);
+            // The second caller waits for the first one's thread.
+            for _ in 0..2 {
+                let given_up = Duration::from_millis(200);
+                tokio::time::timeout(given_up, client.go_back())
+                    .await
+                    .unwrap_err();
+            }
+            was_asked
+        });
+        drop(host);
+        assert!(begun.elapsed() < blocked / 2, "{:?}", begun.elapsed());
+        assert_eq!(asked.try_iter().count(), 1, "one thread at a time");
     }
 }

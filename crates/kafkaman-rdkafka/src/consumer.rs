@@ -13,7 +13,6 @@ use kafkaman_sqlx::{
 };
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
-use rdkafka::error::KafkaError;
 use rdkafka::message::{BorrowedMessage, Message};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -299,7 +298,7 @@ impl RdkafkaConsumer {
         storing.took = None;
         // Before anything is received: behind an owed record there may be no
         // other, and `recv` would wait for one.
-        if let Err(err) = self.go_back().await {
+        if let Err(err) = self.client.go_back().await {
             storing.failed(None, &err);
             return Err(err);
         }
@@ -357,18 +356,6 @@ impl RdkafkaConsumer {
             }
         }
         result.map(|outcome| outcome.stats)
-    }
-
-    /// Go back to what an earlier turn left unacknowledged, off the executor.
-    async fn go_back(&self) -> Result<()> {
-        if !self.client.owes() {
-            return Ok(());
-        }
-        let client = Arc::clone(&self.client);
-        tokio::task::spawn_blocking(move || client.go_back())
-            .await
-            // A panic, or a runtime that is shutting down. What is owed stays so.
-            .map_err(|err| KafkaError::Seek(err.to_string()))?
     }
 
     /// Acknowledge the record to the broker, synchronously.
