@@ -7,7 +7,7 @@
 
 use super::*;
 
-use durable_send_tests::restartable_postgres;
+use durable_send_tests::{restartable_postgres, Said};
 use kafkaman_core::DispatcherConfig;
 use kafkaman_sqlx::ResolvedConfig;
 use kafkaman_worker::run_dispatcher;
@@ -270,6 +270,58 @@ async fn a_record_postgres_can_never_hold_is_quarantined_not_retried() -> TestRe
     );
     assert_eq!(turn().await??.inserted, 1);
     assert_eq!(stored(&harness).await?, ["behind"]);
+    Ok(())
+}
+
+/// On one thread, so that the thread's subscriber hears the loop.
+#[tokio::test]
+async fn the_ingester_says_once_that_it_fails_and_once_that_it_goes_on() -> TestResult {
+    let _test_guard = redpanda_test_lock().lock().await;
+    let (_postgres, _redpanda, brokers, harness) = start_redpanda_harness().await?;
+    let table = harness
+        .received_table::<OrderCreated>()
+        .await?
+        .qualified_name();
+    publish_orders(&brokers, &["refused", "behind"]).await?;
+    sqlx::query(&format!(
+        "ALTER TABLE {table} ADD CONSTRAINT refused CHECK (payload->>'order_id' <> 'refused')"
+    ))
+    .execute(harness.pool())
+    .await?;
+
+    let (said, _listening) = Said::listen();
+    let shutdown = CancellationToken::new();
+    let consumer = subscribed(&brokers, &format!("kafkaman-said-{}", Uuid::new_v4()))?;
+    let looping = tokio::spawn({
+        let (pool, cfg, shutdown) = (harness.pool().clone(), harness.config(), shutdown.clone());
+        async move {
+            let delay = Duration::from_millis(100);
+            let run = consumer.run_ingester::<OrderCreated>(&pool, &cfg, delay, shutdown);
+            run.await
+        }
+    });
+    let begun = tokio::time::Instant::now();
+    while said.errors("Kafka ingest failed again").len() < 4 {
+        assert!(begun.elapsed() < TURN, "the loop should have failed often");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    sqlx::query(&format!("ALTER TABLE {table} DROP CONSTRAINT refused"))
+        .execute(harness.pool())
+        .await?;
+    while stored(&harness).await?.len() < 2 {
+        assert!(begun.elapsed() < 2 * TURN, "both should be stored");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shutdown.cancel();
+    let stats = looping.await??;
+
+    let failed = said.errors("Kafka ingest failed; retrying until it goes on");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let exceptions = said.errors("");
+    assert_eq!(exceptions.len(), 1, "{exceptions:?}");
+    assert_eq!(said.errors("Kafka ingest goes on again").len(), 1);
+    assert!(stats.transient_errors >= 5, "every try is counted");
+    assert_eq!(stored(&harness).await?, ["refused", "behind"]);
     Ok(())
 }
 

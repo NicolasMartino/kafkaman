@@ -564,6 +564,7 @@ impl Runtime {
     pub fn into_tasks_with(self, shutdown: CancellationToken) -> Result<RuntimeTasks, BuildError> {
         let pool = self.context.pool().clone();
         let cfg = Arc::clone(self.context.config());
+        let pacing = cfg.failure_pacing;
         let subsystems = self.subsystems;
         let mut loops: Vec<(String, LoopFuture)> = Vec::new();
 
@@ -614,9 +615,11 @@ impl Runtime {
                 loops.push((
                     format!("relay:{message_type}"),
                     Box::pin(async move {
-                        kafkaman_worker::run(pool, publisher, outbox, relay_cfg, shutdown)
-                            .await
-                            .map_err(|err| Box::new(err) as BoxError)
+                        kafkaman_worker::run_paced(
+                            pool, publisher, outbox, relay_cfg, pacing, shutdown,
+                        )
+                        .await
+                        .map_err(|err| Box::new(err) as BoxError)
                     }),
                 ));
             }
@@ -630,9 +633,15 @@ impl Runtime {
                     loops.push((
                         format!("purger:{message_type}"),
                         Box::pin(async move {
-                            kafkaman_worker::run_purger(pool, purge_table, purge_cfg, shutdown)
-                                .await
-                                .map_err(|err| Box::new(err) as BoxError)
+                            kafkaman_worker::run_purger_paced(
+                                pool,
+                                purge_table,
+                                purge_cfg,
+                                pacing,
+                                shutdown,
+                            )
+                            .await
+                            .map_err(|err| Box::new(err) as BoxError)
                         }),
                     ));
                 }
@@ -646,13 +655,12 @@ impl Runtime {
                         message_type: consumed.message_type.clone(),
                     }
                 })?;
-                let consumer =
-                    RdkafkaConsumer::from_brokers(&self.brokers, group).map_err(|source| {
-                        BuildError::Transport {
-                            brokers: self.brokers.clone(),
-                            source,
-                        }
-                    })?;
+                let consumer = RdkafkaConsumer::from_brokers(&self.brokers, group)
+                    .map_err(|source| BuildError::Transport {
+                        brokers: self.brokers.clone(),
+                        source,
+                    })?
+                    .with_failure_pacing(pacing);
                 consumer
                     .subscribe(&[consumed.topic.as_str()])
                     .map_err(|source| BuildError::Transport {
@@ -690,11 +698,12 @@ impl Runtime {
                 loops.push((
                     format!("dispatcher:{}", consumed.message_type),
                     Box::pin(async move {
-                        kafkaman_worker::run_dispatcher(
+                        kafkaman_worker::run_dispatcher_paced(
                             pool,
                             received,
                             router,
                             dispatcher_cfg,
+                            pacing,
                             shutdown,
                         )
                         .await

@@ -3,7 +3,8 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use kafkaman_core::{
-    DispatcherConfig, LifecycleEmission, PurgeConfig, RelayConfig, TopicMode, MAX_REDRIVE_ROWS,
+    DispatcherConfig, FailurePacing, LifecycleEmission, PurgeConfig, RelayConfig, TopicMode,
+    MAX_REDRIVE_ROWS,
 };
 use serde::Deserialize;
 
@@ -180,6 +181,27 @@ impl DispatcherSection {
         };
         cfg.validate().map_err(|err| err.to_string())?;
         Ok(cfg)
+    }
+}
+
+/// The `[loops]` section of `kafkaman.toml`: how every loop goes on while what
+/// it needs is away.
+///
+/// Optional, and its field too. One section for all of them, because a database
+/// that is away is away for all of them.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LoopsSection {
+    /// The longest wait between two failed tries. Defaults to five seconds; zero
+    /// keeps every wait at the loop's own.
+    #[serde(default, deserialize_with = "deserialize_optional_duration")]
+    pub max_failure_wait: Option<Duration>,
+}
+
+impl LoopsSection {
+    pub fn into_failure_pacing(self) -> FailurePacing {
+        self.max_failure_wait
+            .map_or_else(FailurePacing::default, FailurePacing::new)
     }
 }
 

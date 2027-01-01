@@ -6515,3 +6515,21 @@ Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
 `wiki/specs/m3-durable-receive.spec.md`,
 `wiki/decisions/ingest-poison-quarantine-policy.decision.md`, `wiki/index.md`,
 `wiki/log.md`.
+
+## [2027-01-01] update | loops wait longer and say a failure once
+
+The relay, dispatcher, purger and ingester tried again at a fixed pace and wrote
+an error line for each try. They now double the wait up to `[loops]
+max_failure_wait` (five seconds by default), log once that they fail and once
+that they go on, and log a failure in other words as its own. The queue sampler
+keeps its interval and says so once. Additive: new `_paced` functions and
+`RdkafkaConsumer::with_failure_pacing` take the setting, because the loops'
+config structs are built as literals by adopters and a new field would break them.
+
+`tests/durable-send/tests/loop_failure_pacing.rs` stops the database under the
+three worker loops, and `redpanda_full_loop/storage_failures.rs` refuses a row
+under the ingester; both count the lines.
+
+Pages affected: `wiki/compatibility/loop-failure-pacing.compat.md`,
+`wiki/specs/m3-durable-receive.spec.md`, `wiki/index.md`, `wiki/log.md`, and
+`kafkaman.example.toml`.

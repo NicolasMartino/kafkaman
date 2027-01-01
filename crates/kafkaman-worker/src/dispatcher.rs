@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-use kafkaman_core::DispatcherConfig;
+use kafkaman_core::{DispatcherConfig, FailurePacing};
 use kafkaman_sqlx::{dispatch_once_sampled, DispatchStats, MessageRouter, ReceivedTable};
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::metrics::DispatchMetrics;
-use crate::run_loop::sleep_or_shutdown;
+use crate::run_loop::{sleep_or_shutdown, Trouble};
 use crate::{Error, Result};
 
 /// Run the receive dispatcher until `shutdown` is cancelled.
@@ -21,7 +21,8 @@ use crate::{Error, Result};
 /// Returns `Err` for a configuration that can never succeed, and when the
 /// handler-panic breaker trips — see [`DispatcherConfig::max_consecutive_panicking_rows`].
 /// Every other failure is logged and retried, because a database blip must not
-/// take a dispatcher down.
+/// take a dispatcher down. Failures are paced by [`FailurePacing::default`];
+/// [`run_dispatcher_paced`] takes another.
 pub async fn run_dispatcher(
     pool: PgPool,
     table: ReceivedTable,
@@ -29,9 +30,31 @@ pub async fn run_dispatcher(
     cfg: DispatcherConfig,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    run_dispatcher_paced(pool, table, router, cfg, FailurePacing::default(), shutdown).await
+}
+
+/// [`run_dispatcher`], with its waits between failed cycles set by `pacing`.
+///
+/// A row whose handler fails is not a failed cycle: it has its own schedule, the
+/// retry policy's.
+pub async fn run_dispatcher_paced(
+    pool: PgPool,
+    table: ReceivedTable,
+    router: MessageRouter,
+    cfg: DispatcherConfig,
+    pacing: FailurePacing,
+    shutdown: CancellationToken,
+) -> Result<()> {
     cfg.validate()?;
 
-    let metrics = DispatchMetrics::new(table.descriptor.message_type.as_str());
+    let message_type = table.descriptor.message_type.as_str();
+    let metrics = DispatchMetrics::new(message_type);
+    let mut trouble = Trouble::new(
+        "receive dispatch cycle",
+        message_type,
+        pacing,
+        cfg.poll_interval,
+    );
     let mut lifecycle = cfg.lifecycle.sampler();
     // The rows in the current panic streak, not a count of panics. See
     // `note_panicking_row`.
@@ -43,15 +66,15 @@ pub async fn run_dispatcher(
         }
 
         // A failed cycle is treated as "nothing claimed" rather than propagated:
-        // a transient database error must not stop a dispatcher, and the sleep
-        // that follows is also the backoff.
+        // a transient database error must not stop a dispatcher, and only the
+        // wait that follows is longer.
         let started = Instant::now();
         // The sampler goes in rather than the event coming out. A success event
         // emitted here, after the call returns, names a message type and nothing
         // else — the `kafkaman.dispatch` span it belongs to has already closed,
         // so the line carries no trace id and cannot be pivoted back to the row
         // it describes. `dispatch_once_sampled` emits it inside that span.
-        let claimed = match dispatch_once_sampled(
+        let wait = match dispatch_once_sampled(
             &pool,
             &table,
             &router,
@@ -62,6 +85,7 @@ pub async fn run_dispatcher(
         {
             Ok(stats) => {
                 metrics.cycle();
+                trouble.succeeded();
                 metrics.rows("claimed", stats.claimed);
                 metrics.rows("processed", stats.processed);
                 metrics.rows("failed", stats.failed);
@@ -105,23 +129,18 @@ pub async fn run_dispatcher(
                     // `max_consecutive_panicking_rows`.
                     panicking_rows.clear();
                 }
-                stats.claimed
+                if stats.claimed > 0 {
+                    continue;
+                }
+                cfg.poll_interval
             }
             Err(err) => {
                 metrics.error();
-                tracing::error!(
-                    error = %err,
-                    "receive dispatch cycle failed; retrying after poll interval"
-                );
-                0
+                trouble.failed(&err)
             }
         };
 
-        if claimed > 0 {
-            continue;
-        }
-
-        if !sleep_or_shutdown(cfg.poll_interval, &shutdown).await {
+        if !sleep_or_shutdown(wait, &shutdown).await {
             break;
         }
     }

@@ -113,6 +113,23 @@ impl Error {
     }
 }
 
+impl Error {
+    /// Whether the database was there and refused this one row: a data exception,
+    /// a broken constraint, or a limit.
+    pub(crate) fn refuses_the_row(&self) -> bool {
+        let (Error::Database(err) | Error::Sqlx(kafkaman_sqlx::Error::Sqlx(err))) = self else {
+            return false;
+        };
+        err.as_database_error()
+            .and_then(|err| err.code())
+            .is_some_and(|code| {
+                ["22", "23", "54"]
+                    .iter()
+                    .any(|class| code.starts_with(class))
+            })
+    }
+}
+
 /// Whether the record itself is why its row could not be written.
 ///
 /// A failed record is taken again until it is stored, so one that can never be

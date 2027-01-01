@@ -5,6 +5,7 @@
 
 mod dispatcher_config;
 mod failure_kind;
+mod failure_pacing;
 mod idempotency;
 mod identifier;
 mod lifecycle;

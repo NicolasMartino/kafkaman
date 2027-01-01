@@ -20,6 +20,7 @@ mod enum_macros;
 mod envelope;
 mod error;
 mod failure_kind;
+mod failure_pacing;
 mod idempotency;
 mod identifier;
 mod lifecycle;
@@ -46,6 +47,7 @@ pub use dispatcher_config::DispatcherConfig;
 pub use envelope::Envelope;
 pub use error::Error;
 pub use failure_kind::{FailureStage, ReceivedFailureKind, ReceivedIngestFailureKind};
+pub use failure_pacing::{FailurePacer, FailurePacing, PacedFailure};
 pub use idempotency::{
     IdempotencyIdentity, IdempotencyKey, IdempotencySource, IntoIdempotencyIdentity,
     STRING_SOURCE_IDEMPOTENCY_NAMESPACE,

@@ -8,7 +8,9 @@
 //! a shutdown take a full poll interval to be noticed.
 //!
 //! Every loop treats a failed cycle as transient: it logs and retries, because a
-//! database blip must not take a worker down. Only a configuration that can
+//! database blip must not take a worker down. It says so once, and once more when
+//! it goes on, and waits longer between tries up to
+//! [`FailurePacing::max_wait`](kafkaman_core::FailurePacing::max_wait). Only a configuration that can
 //! never succeed returns `Err`, and it is checked once up front rather than
 //! rediscovered every cycle.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -30,11 +32,11 @@ mod queue_metrics;
 mod relay;
 mod run_loop;
 
-pub use dispatcher::run_dispatcher;
-pub use purger::run_purger;
+pub use dispatcher::{run_dispatcher, run_dispatcher_paced};
+pub use purger::{run_purger, run_purger_paced};
 #[cfg(feature = "metrics")]
 pub use queue_metrics::{run_queue_metrics, QueueMetricsConfig};
-pub use relay::{relay_once, run};
+pub use relay::{relay_once, run, run_paced};
 
 pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 pub type Result<T, E = Error> = std::result::Result<T, E>;

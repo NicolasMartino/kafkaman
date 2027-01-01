@@ -41,7 +41,7 @@ A turn that ends before its offset commit, by an error, a panic or a dropped fut
 
 Malformed payloads, unexpected source topics, schema/deploy-skew deserialize failures, and message-id conflicts are committed past only after an idempotent quarantine row is written to `received_ingest_failures`. Quarantine identity is `(source_topic, source_partition, source_offset)`. Ingest has a consecutive-skip circuit breaker: the default limit is 10 skipped records, configurable through `RdkafkaConsumer::with_max_consecutive_skips`.
 
-The production ingest loop is `RdkafkaConsumer::run_ingester`. It accumulates `IngestLoopStats`, retries transient errors, honors cancellation, and stops loudly on `ConsecutiveSkipLimitExceeded`. Test hooks prove the crash window between durable write and offset commit without changing production ordering.
+The production ingest loop is `RdkafkaConsumer::run_ingester`. It accumulates `IngestLoopStats`, retries transient errors at a growing wait (see `wiki/compatibility/loop-failure-pacing.compat.md`), honors cancellation, and stops loudly on `ConsecutiveSkipLimitExceeded`. Test hooks prove the crash window between durable write and offset commit without changing production ordering.
 
 Receive dispatch uses `dispatch_once` and `run_dispatcher`. Claimed rows are selected from due `Pending` / `Retryable` work with row locks and `SKIP LOCKED`, so one locked or failed row does not permanently block younger due rows. The dispatcher loop drains immediately while work is claimed, sleeps only after an empty cycle, continues after per-cycle failures, and finishes an in-flight dispatch before shutdown.
 

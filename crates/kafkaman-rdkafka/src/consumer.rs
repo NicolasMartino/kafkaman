@@ -4,7 +4,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use kafkaman_config::KafkaTraceHandoff;
-use kafkaman_core::{Envelope, InstrumentDb, KafkaMessage, ProblemType, ReceivedIngestFailureKind};
+use kafkaman_core::{
+    Envelope, FailurePacer, FailurePacing, InstrumentDb, KafkaMessage, PacedFailure, ProblemType,
+    ReceivedIngestFailureKind,
+};
 use kafkaman_sqlx::{
     insert_received_ingest_failure, insert_received_with_outcome, ReceivedInsertOutcome,
     ReceivedTable, ResolvedConfig,
@@ -66,6 +69,51 @@ impl Drop for Unacknowledged<'_> {
         if !self.acknowledged {
             self.consumer.go_back(self.topic, self.at);
         }
+    }
+}
+
+/// How the storing of records goes, over the turns of one loop.
+struct Storing {
+    pacer: FailurePacer,
+    /// The record of the last turn, if it received one.
+    took: Option<RecordLocation>,
+    /// How that record's storing failed.
+    failed: Option<PacedFailure>,
+}
+
+impl Storing {
+    fn new(pacer: FailurePacer) -> Self {
+        Self {
+            pacer,
+            took: None,
+            failed: None,
+        }
+    }
+
+    /// Note a failure. True when it is no repetition.
+    ///
+    /// A row the database refuses is its partition's trouble, and the next
+    /// partition's is another. A database that is away is the loop's, whichever
+    /// record met it.
+    fn failed(&mut self, at: RecordLocation, err: &Error) -> bool {
+        let about = if err.refuses_the_row() {
+            Self::about(at.partition)
+        } else {
+            String::new()
+        };
+        let failed = self.pacer.failed(&about, &err.to_string());
+        self.failed = Some(failed);
+        failed.new
+    }
+
+    /// Note a success, which ends both kinds of trouble. True when nothing fails
+    /// any more and something did.
+    fn succeeded(&mut self, partition: i32) -> bool {
+        self.pacer.succeeded("") | self.pacer.succeeded(&Self::about(partition))
+    }
+
+    fn about(partition: i32) -> String {
+        format!("partition {partition}")
     }
 }
 
@@ -137,6 +185,7 @@ pub struct RdkafkaConsumer {
     /// increment-and-read.
     consecutive_skips: Arc<AtomicUsize>,
     max_consecutive_skips: usize,
+    failure_pacing: FailurePacing,
     /// The skip counted last. A record that is taken again is still one record,
     /// and must not trip the breaker by itself.
     last_skip: Mutex<Option<RecordLocation>>,
@@ -173,6 +222,7 @@ impl RdkafkaConsumer {
             consumer,
             consecutive_skips: Arc::new(AtomicUsize::new(0)),
             max_consecutive_skips: Self::DEFAULT_MAX_CONSECUTIVE_SKIPS,
+            failure_pacing: FailurePacing::default(),
             last_skip: Mutex::new(None),
             owed: Mutex::new(BTreeMap::new()),
             #[cfg(feature = "internal-hooks")]
@@ -182,6 +232,12 @@ impl RdkafkaConsumer {
 
     pub fn with_max_consecutive_skips(mut self, max_consecutive_skips: usize) -> Self {
         self.max_consecutive_skips = max_consecutive_skips.max(1);
+        self
+    }
+
+    /// How [`Self::run_ingester`] waits between failed tries.
+    pub fn with_failure_pacing(mut self, failure_pacing: FailurePacing) -> Self {
+        self.failure_pacing = failure_pacing;
         self
     }
 
@@ -231,11 +287,27 @@ impl RdkafkaConsumer {
     where
         P: KafkaMessage + DeserializeOwned + Serialize,
     {
+        let pacer = self.failure_pacing.pacer(Duration::ZERO);
+        self.turn::<P>(pool, cfg, &mut Storing::new(pacer)).await
+    }
+
+    /// [`Self::ingest_once`], as one of several whose failures belong together.
+    async fn turn<P>(
+        &self,
+        pool: &PgPool,
+        cfg: &ResolvedConfig,
+        storing: &mut Storing,
+    ) -> Result<IngestStats>
+    where
+        P: KafkaMessage + DeserializeOwned + Serialize,
+    {
         // The registered topic, prefix included, resolved before a record is
         // taken: an unregistered type fails here without consuming anything.
         let topic = cfg.descriptor_for::<P>()?.topic;
+        storing.took = None;
         let message = self.consumer.recv().await?;
         let at = RecordLocation::of(&message);
+        storing.took = Some(at);
         // Declared after the message and so dropped before it, and armed before
         // anything that can fail.
         let mut taken = Unacknowledged {
@@ -246,11 +318,13 @@ impl RdkafkaConsumer {
         };
         if let Some(offset) = self.owed_before(message.topic(), at) {
             taken.at.offset = offset;
-            return Err(Error::BehindUnstoredRecord {
+            let err = Error::BehindUnstoredRecord {
                 partition: at.partition,
                 offset: at.offset,
                 unstored: offset,
-            });
+            };
+            storing.failed(at, &err);
+            return Err(err);
         }
         // Headers are readable before the payload is, and that is what lets the
         // span open before the work it describes. Decoding first put the decode
@@ -284,7 +358,15 @@ impl RdkafkaConsumer {
                     kafkaman_core::record_exception(&span, refusal);
                 }
             }
-            Err(err) => kafkaman_core::record_exception(&span, err),
+            // The same failure is one exception to a loop, however often
+            // the record is taken again. The span is marked failed each time.
+            Err(err) => {
+                if storing.failed(at, err) {
+                    kafkaman_core::record_exception(&span, err);
+                } else {
+                    kafkaman_core::record_error(&span, err);
+                }
+            }
         }
         result.map(|outcome| outcome.stats)
     }
@@ -589,8 +671,10 @@ impl RdkafkaConsumer {
 
     /// Runs the receive ingester until `shutdown` is cancelled or the poison breaker trips.
     ///
-    /// Transient Kafka/SQL errors are logged and retried after `retry_delay`, with the same
-    /// record: nothing is passed over, however long the database is away. Deterministic
+    /// Transient Kafka/SQL errors are retried with the same record: nothing is passed over,
+    /// however long the database is away. The first wait is `retry_delay` and later ones go by
+    /// [`Self::with_failure_pacing`]. A failure is logged once, and once more when the loop
+    /// goes on; `transient_errors` and the error counter count every try. Deterministic
     /// poison records are handled by [`Self::ingest_once`]; if the consecutive skip limit is
     /// reached, the breaker error is returned without committing the breaker record.
     pub async fn run_ingester<P>(
@@ -613,15 +697,33 @@ impl RdkafkaConsumer {
         let topic = cfg.descriptor_for::<P>()?.topic;
         let metrics = IngestMetrics::new(P::MESSAGE_TYPE, topic);
 
+        // The client queues an error for each of its own tries of a broker that is
+        // away. Those are read at the first, short wait: at a longer one they
+        // would still be being read long after the broker is back.
+        let mut receiving = self.failure_pacing.pacer(retry_delay);
+        let mut storing = Storing::new(self.failure_pacing.pacer(retry_delay));
+
         loop {
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return Ok(loop_stats),
-                result = self.ingest_once::<P>(pool, cfg) => result,
+                result = self.turn::<P>(pool, cfg, &mut storing) => result,
             };
 
+            if storing.took.is_some() && receiving.succeeded("") {
+                tracing::info!(
+                    message_type = P::MESSAGE_TYPE,
+                    "Kafka ingest receives again"
+                );
+            }
             match result {
                 Ok(stats) => {
+                    if storing.succeeded(stats.partition) {
+                        tracing::info!(
+                            message_type = P::MESSAGE_TYPE,
+                            "Kafka ingest goes on again"
+                        );
+                    }
                     // The per-record result is reported by `ingest_once`, inside
                     // the span that produced it. Reporting it here instead put
                     // the line outside every span the record has, which is where
@@ -637,15 +739,41 @@ impl RdkafkaConsumer {
                 Err(err) => {
                     loop_stats.transient_errors += 1;
                     metrics.error("transient");
-                    tracing::error!(
-                        error = %err,
-                        retry_delay_ms = retry_delay.as_millis() as u64,
-                        "Kafka ingest failed; retrying"
+                    // `None`: nothing was received.
+                    let paced = storing.failed.take();
+                    let new = paced.map_or_else(
+                        || receiving.failed("", &err.to_string()).new,
+                        |paced| paced.new,
                     );
+                    let wait = paced.map_or(retry_delay, |paced| paced.wait);
+                    let (partition, offset) = (
+                        storing.took.map(|at| at.partition),
+                        storing.took.map(|at| at.offset),
+                    );
+                    let retry_ms = wait.as_millis() as u64;
+                    if new {
+                        tracing::error!(
+                            error = %err,
+                            message_type = P::MESSAGE_TYPE,
+                            partition,
+                            offset,
+                            retry_ms,
+                            "Kafka ingest failed; retrying until it goes on"
+                        );
+                    } else {
+                        tracing::debug!(
+                            error = %err,
+                            message_type = P::MESSAGE_TYPE,
+                            partition,
+                            offset,
+                            retry_ms,
+                            "Kafka ingest failed again"
+                        );
+                    }
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => return Ok(loop_stats),
-                        _ = tokio::time::sleep(retry_delay) => {}
+                        _ = tokio::time::sleep(wait) => {}
                     }
                 }
             }

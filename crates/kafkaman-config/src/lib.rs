@@ -29,8 +29,8 @@ pub use observability::{
 pub use retry::{DlqMode, RetryConfig, RetryPolicy, RetryPolicyOverride};
 pub use schema::ConfigSchema;
 pub use sections::{
-    DispatcherSection, ObservabilitySection, RecoveryConfig, RecoverySection, RelaySection,
-    RetentionSection, RetrySection, TopicsSection,
+    DispatcherSection, LoopsSection, ObservabilitySection, RecoveryConfig, RecoverySection,
+    RelaySection, RetentionSection, RetrySection, TopicsSection,
 };
 
 #[cfg(test)]

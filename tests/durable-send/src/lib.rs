@@ -18,6 +18,7 @@ use std::error::Error as StdError;
 
 mod containers;
 mod fixtures;
+mod said;
 
 pub use containers::{
     postgres, postgres_for_suite, redpanda, restartable_postgres, TestPostgres,
@@ -26,6 +27,7 @@ pub use containers::{
     CONTAINER_LABEL_SUITE_VALUE,
 };
 pub use fixtures::{KeylessProduct, ProductSnapshot, RegionalProduct};
+pub use said::Said;
 
 use kafkaman_config::Config;
 use kafkaman_core::{IdempotencyIdentity, IdempotencyKey};
