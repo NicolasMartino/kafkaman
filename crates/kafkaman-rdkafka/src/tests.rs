@@ -3,6 +3,7 @@ use rdkafka::message::{Header, OwnedHeaders, OwnedMessage};
 use rdkafka::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::error::never_storable_code;
 use crate::ingest_record::{record_envelope, RecordHeaders};
 use crate::Error;
 
@@ -536,4 +537,33 @@ mod problem_types {
              an application owner can act on"
         );
     }
+}
+
+#[test]
+fn only_codes_that_blame_the_row_quarantine_it() {
+    for code in ["22P05", "22021", "54000"] {
+        assert!(never_storable_code(code), "{code}");
+    }
+    // Connection lost, shutting down, disk full, too many connections, no such
+    // table, serialization failure, a constraint somebody added.
+    for code in [
+        "08006", "57P01", "53100", "53300", "42P01", "40001", "23514",
+    ] {
+        assert!(!never_storable_code(code), "{code}");
+    }
+}
+
+/// Postgres holds no NUL, and a quarantine row that cannot be written would stop
+/// the partition at the record it exists to get past.
+#[test]
+fn a_quarantine_record_holds_no_nul_but_in_its_bytes() {
+    let message = record(header("note", "a\0b"));
+    let failure = crate::ingest_record::ingest_failure_record::<ProductSnapshot, _>(
+        &message,
+        ProductSnapshot::TOPIC,
+        kafkaman_core::ReceivedIngestFailureKind::InvalidHeader,
+        "invalid value `a\0b`".to_owned(),
+    );
+    assert_eq!(failure.error, "invalid value `a\u{FFFD}b`");
+    assert_eq!(failure.headers, serde_json::json!({"note": ["a\u{FFFD}b"]}));
 }

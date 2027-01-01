@@ -34,7 +34,8 @@ where
         message_type: P::MESSAGE_TYPE.to_owned(),
         expected_topic: expected_topic.to_owned(),
         kind,
-        error,
+        // An error may quote the value it refuses.
+        error: without_nul(&error),
     }
 }
 
@@ -43,7 +44,9 @@ where
 /// A list per key, because Kafka permits repeats and a quarantine record that
 /// silently kept only the last one would misrepresent the thing it exists to
 /// preserve. Values are lossy-decoded rather than rejected: this runs on the
-/// path already handling a record known to be malformed.
+/// path already handling a record known to be malformed. That includes a NUL,
+/// which Postgres cannot hold: a quarantine row that cannot be written would
+/// stop the partition at the very record it exists to get past.
 ///
 /// Built as a JSON object directly instead of through `serde_json::to_value`,
 /// so the signature carries no error case for a conversion that cannot fail.
@@ -55,7 +58,7 @@ fn all_headers<H: Headers>(headers: Option<&H>) -> serde_json::Value {
         for header in headers.iter() {
             let value = header
                 .value
-                .map(|value| String::from_utf8_lossy(value).into_owned())
+                .map(|value| without_nul(&String::from_utf8_lossy(value)))
                 .unwrap_or_default();
             grouped
                 .entry(header.key.to_owned())
@@ -73,6 +76,10 @@ fn all_headers<H: Headers>(headers: Option<&H>) -> serde_json::Value {
             })
             .collect(),
     )
+}
+
+fn without_nul(text: &str) -> String {
+    text.replace('\0', "\u{FFFD}")
 }
 
 /// One consumed record, decoded.

@@ -37,6 +37,8 @@ Deduplication is based on the required business `idempotency_key`. `insert_recei
 
 Kafka ingest parses kafkaman metadata headers, requires `kafkaman-idempotency-key`, accepts only the expected topic for the message type, and copies user headers outside the reserved `kafkaman-*` namespace. The durable write is ordered before offset commit. If the process crashes after the durable write and before offset commit, redelivery deduplicates against the existing row.
 
+A turn that ends before its offset commit, by an error, a panic or a dropped future, puts the client back to its record, so the next turn takes the same one. Without that the next record's commit would acknowledge a record that was never stored. A record therefore holds its partition until it is stored or quarantined; see `wiki/compatibility/ingest-takes-failed-record-again.compat.md`.
+
 Malformed payloads, unexpected source topics, schema/deploy-skew deserialize failures, and message-id conflicts are committed past only after an idempotent quarantine row is written to `received_ingest_failures`. Quarantine identity is `(source_topic, source_partition, source_offset)`. Ingest has a consecutive-skip circuit breaker: the default limit is 10 skipped records, configurable through `RdkafkaConsumer::with_max_consecutive_skips`.
 
 The production ingest loop is `RdkafkaConsumer::run_ingester`. It accumulates `IngestLoopStats`, retries transient errors, honors cancellation, and stops loudly on `ConsecutiveSkipLimitExceeded`. Test hooks prove the crash window between durable write and offset commit without changing production ordering.
@@ -89,6 +91,12 @@ Redpanda full-loop coverage includes:
 - `run_ingester_processes_records_until_cancelled`
 - `run_ingester_stops_loudly_on_consecutive_schema_failures`
 - `ingest_skips_records_from_unexpected_source_topic`
+- `a_record_the_database_refused_is_taken_again_until_it_is_stored`
+- `a_record_whose_quarantine_failed_is_taken_again_and_counts_once`
+- `a_turn_stopped_while_it_stored_leaves_its_record_for_the_next`
+- `a_record_stored_but_not_acknowledged_is_acknowledged_by_the_next_turn`
+- `a_record_postgres_can_never_hold_is_quarantined_not_retried`
+- `no_record_is_lost_while_the_database_goes_and_comes_back`
 
 Recorded verification commands:
 

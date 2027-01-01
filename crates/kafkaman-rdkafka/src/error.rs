@@ -49,6 +49,19 @@ pub enum Error {
     #[error("Kafka record arrived on topic `{actual}` while `{expected}` was expected")]
     UnexpectedTopic { expected: String, actual: String },
 
+    /// The client could not be moved back to a record that was not stored, and
+    /// handed out one behind it. Nothing of it was kept: going back is tried
+    /// again.
+    #[error(
+        "record at partition {partition} offset {offset} has to wait: offset {unstored} before it \
+         is not stored yet"
+    )]
+    BehindUnstoredRecord {
+        partition: i32,
+        offset: i64,
+        unstored: i64,
+    },
+
     #[error(
         "consecutive ingest skip limit {limit} reached at partition {partition} offset {offset}"
     )]
@@ -83,17 +96,52 @@ impl Error {
             Error::Serde(_) => Some(ReceivedIngestFailureKind::InvalidPayload),
             Error::InvalidHeader { .. } => Some(ReceivedIngestFailureKind::InvalidHeader),
             Error::UnexpectedTopic { .. } => Some(ReceivedIngestFailureKind::UnexpectedTopic),
+            Error::Sqlx(err) if never_storable(err) => {
+                Some(ReceivedIngestFailureKind::InvalidPayload)
+            }
             Error::Kafka(_)
             | Error::Sqlx(_)
             | Error::Database(_)
             | Error::Delivery(_)
             | Error::Core(_)
             | Error::TopicAdmin { .. }
+            | Error::BehindUnstoredRecord { .. }
             | Error::ConsecutiveSkipLimitExceeded { .. } => None,
             #[cfg(feature = "internal-hooks")]
             Error::Observer(_) => None,
         }
     }
+}
+
+/// Whether the record itself is why its row could not be written.
+///
+/// A failed record is taken again until it is stored, so one that can never be
+/// stored has to be told apart or it stops its partition. Kept narrow, because
+/// the other mistake is worse: a good record filed away because the database was
+/// in trouble. Whatever is not listed is retried, and shows as a loop that fails
+/// and a partition whose lag grows.
+fn never_storable(err: &kafkaman_sqlx::Error) -> bool {
+    match err {
+        kafkaman_sqlx::Error::ApplicationPanicked { .. } | kafkaman_sqlx::Error::Serde(_) => true,
+        kafkaman_sqlx::Error::Sqlx(sqlx::Error::Database(err)) => {
+            err.code().is_some_and(|code| never_storable_code(&code))
+        }
+        _ => false,
+    }
+}
+
+/// The SQLSTATEs that only the values of a row can cause.
+pub(crate) fn never_storable_code(code: &str) -> bool {
+    matches!(
+        code,
+        // `untranslatable_character`: a `\u0000` in `jsonb`.
+        "22P05"
+        // `character_not_in_repertoire`: a NUL in `text`.
+        | "22021"
+        // `program_limit_exceeded`: an entity key too long for its index, a
+        // payload too large for `jsonb`.
+        | "54000"
+    )
 }
 
 impl kafkaman_core::ProblemType for Error {
@@ -105,7 +153,9 @@ impl kafkaman_core::ProblemType for Error {
             Self::Sqlx(error) => error.problem_type(),
             Self::Core(error) => error.problem_type(),
 
-            Self::Kafka(_) | Self::Database(_) => problem::INFRASTRUCTURE,
+            Self::Kafka(_) | Self::Database(_) | Self::BehindUnstoredRecord { .. } => {
+                problem::INFRASTRUCTURE
+            }
             #[cfg(feature = "internal-hooks")]
             Self::Observer(_) => problem::INFRASTRUCTURE,
 

@@ -6493,3 +6493,25 @@ environment of a host can run its own copy of every topic on one shared broker.
 Pages affected: `wiki/compatibility/topic-convergence-api.compat.md`,
 `wiki/specs/entity-first-propagation.spec.md`, `wiki/index.md`, `wiki/log.md`,
 and `kafkaman.example.toml`.
+
+## [2027-01-01] update | ingest takes a failed record again
+
+A turn of `RdkafkaConsumer::ingest_once` that ended before its offset commit left
+the client behind its record, and the next record's commit acknowledged both:
+every database outage lost records with no lag to show for it. The turn now seeks
+back to its record, also when it is dropped or panics; a consumer that cannot go
+back takes nothing behind the record. With that, a record Postgres can never hold
+(a NUL, a value over a fixed limit) would stop its partition, so it is
+quarantined, and a record that is skipped again counts once for the breaker.
+
+Shown in `redpanda_full_loop/storage_failures.rs`, six tests against a real
+broker and database: all fail without the repair and pass with it. In the outage
+test (200 records on three partitions, the database stopped four times, a second
+member joining and leaving) 23 records were lost before; now none is missing,
+none is applied twice and each partition is stored in order. The whole full-loop
+binary passes, 20 tests.
+
+Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
+`wiki/specs/m3-durable-receive.spec.md`,
+`wiki/decisions/ingest-poison-quarantine-policy.decision.md`, `wiki/index.md`,
+`wiki/log.md`.
