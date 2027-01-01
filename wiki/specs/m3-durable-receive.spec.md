@@ -37,7 +37,7 @@ Deduplication is based on the required business `idempotency_key`. `insert_recei
 
 Kafka ingest parses kafkaman metadata headers, requires `kafkaman-idempotency-key`, accepts only the expected topic for the message type, and copies user headers outside the reserved `kafkaman-*` namespace. The durable write is ordered before offset commit. If the process crashes after the durable write and before offset commit, redelivery deduplicates against the existing row.
 
-A turn that ends before its offset commit, by an error, a panic or a dropped future, puts the client back to its record, so the next turn takes the same one. Without that the next record's commit would acknowledge a record that was never stored. A record therefore holds its partition until it is stored or quarantined; see `wiki/compatibility/ingest-takes-failed-record-again.compat.md`.
+A turn that ends before its offset commit, by an error, a panic or a dropped future, leaves its record owed, and the next turn goes back to it before it receives anything. Without that the next record's commit would acknowledge a record that was never stored. A record therefore holds its partition until it is stored or quarantined; see `wiki/compatibility/ingest-takes-failed-record-again.compat.md`.
 
 Malformed payloads, unexpected source topics, schema/deploy-skew deserialize failures, and message-id conflicts are committed past only after an idempotent quarantine row is written to `received_ingest_failures`. Quarantine identity is `(source_topic, source_partition, source_offset)`. Ingest has a consecutive-skip circuit breaker: the default limit is 10 skipped records, configurable through `RdkafkaConsumer::with_max_consecutive_skips`.
 
@@ -96,6 +96,11 @@ Redpanda full-loop coverage includes:
 - `a_turn_stopped_while_it_stored_leaves_its_record_for_the_next`
 - `a_record_stored_but_not_acknowledged_is_acknowledged_by_the_next_turn`
 - `a_record_postgres_can_never_hold_is_quarantined_not_retried`
+- `a_record_with_none_behind_it_is_taken_again_when_going_back_failed_first`
+- `a_client_that_answers_late_does_not_hold_up_the_executor`
+- `a_refusal_that_may_pass_never_costs_the_record`
+- `a_partition_lost_and_given_back_is_taken_up_where_the_group_is`
+- `a_gap_in_the_offsets_changes_nothing`
 - `no_record_is_lost_while_the_database_goes_and_comes_back`
 
 Recorded verification commands:

@@ -35,6 +35,13 @@ pub trait RdkafkaConsumerTestExt: Sized {
     fn with_post_durable_write_hook<F>(self, hook: F) -> Self
     where
         F: Fn(IngestCommitContext) -> kafkaman_rdkafka::Result<()> + Send + Sync + 'static;
+
+    /// Attach an observer to the moment the client is asked to go back to a
+    /// record, given its partition and offset: `false` refuses, and sleeping
+    /// answers late.
+    fn with_seek_hook<F>(self, hook: F) -> Self
+    where
+        F: Fn(i32, i64) -> bool + Send + Sync + 'static;
 }
 
 #[cfg(feature = "redpanda")]
@@ -44,5 +51,12 @@ impl RdkafkaConsumerTestExt for kafkaman_rdkafka::RdkafkaConsumer {
         F: Fn(IngestCommitContext) -> kafkaman_rdkafka::Result<()> + Send + Sync + 'static,
     {
         self.with_post_durable_write_observer(hook)
+    }
+
+    fn with_seek_hook<F>(self, hook: F) -> Self
+    where
+        F: Fn(i32, i64) -> bool + Send + Sync + 'static,
+    {
+        self.with_seek_observer(hook)
     }
 }

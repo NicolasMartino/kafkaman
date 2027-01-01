@@ -331,7 +331,8 @@ durable entity propagation ledger and local cache store.
 - [compatibility/ingest-takes-failed-record-again.compat.md](compatibility/ingest-takes-failed-record-again.compat.md)
   - A turn that could not store its record goes back to it. Before, the next
   record's commit acknowledged it, and every database outage lost records with
-  no lag to show for it. Adds `Error::BehindUnstoredRecord`. Status: Active.
+  no lag to show for it. Adds `Error::CannotGoBack` and `Error::HoldsNul`.
+  Status: Active.
 - [compatibility/loop-failure-pacing.compat.md](compatibility/loop-failure-pacing.compat.md)
   - Additive: a loop that fails waits longer each time, up to `[loops]
   max_failure_wait`, and logs once that it fails and once that it goes on.

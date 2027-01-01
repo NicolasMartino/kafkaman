@@ -3,7 +3,7 @@ use rdkafka::message::{Header, OwnedHeaders, OwnedMessage};
 use rdkafka::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::error::never_storable_code;
+use crate::error::holds_nul;
 use crate::ingest_record::{record_envelope, RecordHeaders};
 use crate::Error;
 
@@ -539,18 +539,23 @@ mod problem_types {
     }
 }
 
+/// A text that spells the escape out, `\u0000`, holds a backslash and five
+/// characters, and Postgres stores it.
 #[test]
-fn only_codes_that_blame_the_row_quarantine_it() {
-    for code in ["22P05", "22021", "54000"] {
-        assert!(never_storable_code(code), "{code}");
-    }
-    // Connection lost, shutting down, disk full, too many connections, no such
-    // table, serialization failure, a constraint somebody added.
-    for code in [
-        "08006", "57P01", "53100", "53300", "42P01", "40001", "23514",
-    ] {
-        assert!(!never_storable_code(code), "{code}");
-    }
+fn only_a_record_that_holds_a_nul_is_said_to() {
+    let envelope = |name: &str, header: &str| {
+        let mut envelope = Envelope::new(ProductSnapshot {
+            product_id: "p-1".to_owned(),
+            name: name.to_owned(),
+        });
+        envelope
+            .headers
+            .insert("note".to_owned(), header.to_owned());
+        envelope
+    };
+    assert!(!holds_nul(&envelope("caf\u{e9} \\u0000", "plain")));
+    assert!(holds_nul(&envelope("a\0b", "plain")));
+    assert!(holds_nul(&envelope("plain", "a\0b")));
 }
 
 /// Postgres holds no NUL, and a quarantine row that cannot be written would stop

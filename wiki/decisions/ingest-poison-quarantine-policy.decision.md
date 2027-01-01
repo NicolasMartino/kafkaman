@@ -43,10 +43,10 @@ breaker bounds silent loss.
 - Consumers must choose and monitor a skip threshold appropriate for the topic.
 - A poison record can still block the partition after the breaker trips; this is
   deliberate and safer than unbounded committed skips.
-- A record the database can never hold (a NUL, a value over a fixed limit) is
-  deterministic poison too, although only the insert finds out. It is
-  quarantined by its SQLSTATE, from a short list. Any other refusal is taken for
-  the database's trouble: the record is tried again and its partition waits
-  (2027-01-01).
+- A record that holds a NUL is deterministic poison too, although only the insert
+  finds out. It is quarantined when the database refused a character and the
+  record is seen to hold a NUL. Every other refusal may pass or be mended, so the
+  record is tried again and its partition waits: waiting shows and ends, a good
+  record set aside does neither (2027-01-01).
 - Message-id conflict handling is no longer indistinguishable from legitimate
   idempotency-key redelivery.

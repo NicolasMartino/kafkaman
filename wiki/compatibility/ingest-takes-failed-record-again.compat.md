@@ -7,6 +7,7 @@
 - Scope: What `RdkafkaConsumer::ingest_once` and `run_ingester` do with a record
   that was not stored; which records are quarantined instead
 - Sources:
+  - crates/kafkaman-rdkafka/src/client.rs
   - crates/kafkaman-rdkafka/src/consumer.rs
   - crates/kafkaman-rdkafka/src/error.rs
   - crates/kafkaman-rdkafka/src/ingest_record.rs
@@ -30,37 +31,44 @@ same way, and so did a quarantine row that could not be written.
 
 ## Behaviour now
 
-- A turn that ends without its offset commit puts the client back to its record,
-  by a seek to its topic, partition and offset. That covers an error, a panic and
-  a dropped future. The next turn takes the same record.
+- A turn that ends without its offset commit leaves its record owed. That covers
+  an error, a panic and a dropped future, and costs the executor nothing: only
+  the offset is noted.
+- The next turn goes back to every owed record before it receives anything, by a
+  seek to its topic, partition and offset. The client may answer late, so this
+  runs on a blocking thread of the runtime and can be given up by a shutdown.
 - Nothing is asked of the broker and the group does not rebalance, so the other
   members are not disturbed.
-- If the partition was taken away meanwhile, there is nothing to put back: its
-  next holder starts from the committed offset, which is this record or an
-  earlier one.
-- If going back fails for another reason, the consumer remembers the record and
-  takes nothing behind it on that partition. The turn returns
-  `Error::BehindUnstoredRecord` and goes back again.
+- If the partition was taken away meanwhile, nothing is owed any more: its next
+  holder starts from the committed offset, which is this record or an earlier
+  one.
+- If going back fails while the partition is still held, the turn returns
+  `Error::CannotGoBack` and receives nothing, on any partition. The next turn
+  tries again; `run_ingester` waits in between like after any other failure.
 - A record that was stored but whose offset commit failed is taken again too. It
   is known by its idempotency key and its offset is committed then, so a quiet
   partition no longer shows a lag until its next record.
 - After `ConsecutiveSkipLimitExceeded` the record that tripped the breaker is the
   next one taken, also by the same consumer. Calling again after the breaker used
-  to step over it. A record that is skipped again counts once.
+  to step over it. The breaker counts records, not turns: one that is skipped
+  again counts once, also when several partitions take turns.
 
 ## A record the database refuses
 
 A failed record is tried until it is stored, so it holds its partition
 meanwhile. Two cases:
 
-- The record itself is why: its payload or a header holds a NUL, which Postgres
-  has in neither `jsonb` nor `text` (`22P05`, `22021`), its entity key is too long
-  for the index or its payload too large (`54000`), or its type does not
-  serialize. It is quarantined as `InvalidPayload`, and the breaker counts it like
-  any other. The quarantine row replaces a NUL in headers and error text by
-  U+FFFD; the payload is kept byte for byte.
-- Anything else, a constraint someone added to a received table for example, is
-  not the record's fault as far as the library can know. The partition stands
+- The record proves that it is why: Postgres refuses a character (`22P05`,
+  `22021`) and the payload, a header or the source of the key does hold a NUL,
+  which Postgres has in neither `jsonb` nor `text`. It is quarantined as
+  `InvalidPayload`, and the breaker counts it like any other. The quarantine row
+  replaces a NUL in headers and error text by U+FFFD; the payload is kept byte
+  for byte.
+- Anything else is not proved to be the record's fault, because a code alone
+  does not prove it. `54000` is an entity key too long for its index, but also a
+  database short of MultiXacts; `22P05` is also a database whose encoding lacks a
+  character; a constraint was added by someone; a panic or a type that does not
+  serialize is mended by a deployment. The partition stands
   still on purpose. It shows as the loop's error line, as a growing
   `kafkaman.kafka.ingest.errors` and as lag on that partition, and it goes on by itself
   when the refusal ends. To give a record up, move the group past it with
@@ -69,7 +77,7 @@ meanwhile. Two cases:
 ## Public surface and semver
 
 Additive: `kafkaman_rdkafka::Error` is `#[non_exhaustive]` and gains
-`BehindUnstoredRecord`. No signature, setting, table or topic changes. A patch or
+`CannotGoBack` and `HoldsNul`. No signature, setting, table or topic changes. A patch or
 minor release.
 
 ## Migration

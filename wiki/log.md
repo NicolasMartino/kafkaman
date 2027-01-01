@@ -6533,3 +6533,32 @@ under the ingester; both count the lines.
 Pages affected: `wiki/compatibility/loop-failure-pacing.compat.md`,
 `wiki/specs/m3-durable-receive.spec.md`, `wiki/index.md`, `wiki/log.md`, and
 `kafkaman.example.toml`.
+
+## [2027-01-01] update | going back is the next turn's work, and quarantine needs proof
+
+A review of the repair above found four faults in it, all mended:
+
+- A seek that failed while the partition was still held was only remembered, and
+  the next turn waited for a record first. Behind the last record of a partition
+  none comes, so it was never taken again. What is owed is now settled before
+  anything is received.
+- Dropping a turn sought there and then, and blocked its executor while the
+  client was late. It now only notes the offset; the next turn goes back on a
+  blocking thread. Both are one mechanism, `client.rs`.
+- A SQLSTATE alone had a record quarantined. `54000` is also a database short of
+  MultiXacts, and a good record would have been set aside for good. Of what only
+  the insert finds out, a record is now quarantined for one reason: it is seen to
+  hold a NUL. Every other refusal holds the partition and is tried again.
+- The breaker remembered only the last record it counted, so two partitions whose
+  commits failed in turn tripped it with two records. It now keeps the records of
+  the streak.
+
+`Error::BehindUnstoredRecord`, never released, is replaced by
+`Error::CannotGoBack`; `Error::HoldsNul` is new. Each fault has a test that fails
+when its repair is taken out, and so have a partition that is lost and given back
+and a gap in the offsets.
+
+Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
+`wiki/specs/m3-durable-receive.spec.md`,
+`wiki/decisions/ingest-poison-quarantine-policy.decision.md`, `wiki/index.md`,
+`wiki/log.md`.

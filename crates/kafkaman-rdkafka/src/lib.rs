@@ -10,6 +10,7 @@ pub use kafkaman_core;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+mod client;
 mod consumer;
 mod error;
 #[cfg(feature = "internal-hooks")]
