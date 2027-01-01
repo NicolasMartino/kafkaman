@@ -65,14 +65,33 @@ meanwhile. Two cases:
   replaces a NUL in headers and error text by U+FFFD; the payload is kept byte
   for byte.
 - Anything else is not proved to be the record's fault, because a code alone
-  does not prove it. `54000` is an entity key too long for its index, but also a
-  database short of MultiXacts; `22P05` is also a database whose encoding lacks a
-  character; a constraint was added by someone; a panic or a type that does not
-  serialize is mended by a deployment. The partition stands
-  still on purpose. It shows as the loop's error line, as a growing
-  `kafkaman.kafka.ingest.errors` and as lag on that partition, and it goes on by itself
-  when the refusal ends. To give a record up, move the group past it with
-  the broker's own tool.
+  does not prove it. `54000` is a value over a limit, but also a database short of
+  MultiXacts; `22P05` is also a database whose encoding lacks a character; a
+  constraint or an index was added by someone; a panic or a type that does not
+  serialize is mended by a deployment. The partition stands still on purpose.
+
+An entity key too long for an index does not hold a partition. The received table
+has no index on it, so the record is stored; the cache table has it as its primary
+key (about 2,700 bytes after compression), so the dispatch of that row fails, is
+retried and ends among the failed rows, where the dead-letter tools find it. The
+outbox has such an index too, so a producer that uses this library is refused the
+key when it enqueues. An adopter who indexes the received table's `entity_key`
+brings the limit to ingest, and with it a partition that waits.
+
+## Freeing a partition that waits
+
+It shows as one error line, "Kafka ingest failed; retrying until it goes on", with
+the partition, the offset and the database's own words; as a growing
+`kafkaman.kafka.ingest.errors`; and as lag on that one partition.
+
+1. Mend what refuses: drop the constraint or the index, give the database what it
+   lacks, deploy the repaired type. Nothing else is needed. The same record is
+   tried again within `max_failure_wait` and the loop says that it goes on.
+2. If the record is to be given up instead, first copy it from the topic by its
+   partition and offset: it is in no table, and nothing will say later that it is
+   missing. Then stop every consumer of the group, because the broker moves only a
+   group without members, set the group to the next offset on that partition
+   alone with the broker's own tool, and start the consumers.
 
 ## Public surface and semver
 

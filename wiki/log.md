@@ -6562,3 +6562,14 @@ Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
 `wiki/specs/m3-durable-receive.spec.md`,
 `wiki/decisions/ingest-poison-quarantine-policy.decision.md`, `wiki/index.md`,
 `wiki/log.md`.
+
+## [2027-01-01] update | how a partition that waits is freed
+
+The compatibility note said that an entity key too long for its index holds its
+partition. It does not: the received table has no index on the key. Tried on
+Postgres with a key of 12,800 characters: the received row was stored, a table
+with the key as its primary key, as the cache has it, refused it with `54000`. The
+note now says so, and how an operator frees a partition that does wait.
+
+Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
+`wiki/log.md`.
