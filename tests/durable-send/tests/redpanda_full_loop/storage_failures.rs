@@ -368,14 +368,9 @@ async fn a_record_with_none_behind_it_is_taken_again_when_going_back_failed_firs
     let (pool, cfg) = (harness.pool(), harness.config());
     refuse(pool, &table, "last").await?;
 
-    let refusals = std::sync::atomic::AtomicUsize::new(3);
+    let asked = std::sync::atomic::AtomicUsize::new(0);
     let consumer = subscribed(&brokers, &format!("kafkaman-last-{}", Uuid::new_v4()))?
-        .with_seek_hook(move |_, _| {
-            use std::sync::atomic::Ordering::Relaxed;
-            refusals
-                .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
-                .is_err()
-        });
+        .with_seek_hook(move |_, _| asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3);
     let turn = || tokio::time::timeout(TURN, consumer.ingest_once::<OrderCreated>(pool, &cfg));
     turn().await?.expect_err("the database refuses the row");
     refuse_no_more(pool, &table).await?;
