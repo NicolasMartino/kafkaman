@@ -1,10 +1,10 @@
-use kafkaman_core::PurgeConfig;
+use kafkaman_core::{FailurePacing, PurgeConfig};
 use kafkaman_sqlx::{purge_outbox_once, OutboxTable};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::metrics::SchedulerMetrics;
-use crate::run_loop::sleep_or_shutdown;
+use crate::run_loop::{sleep_or_shutdown, Trouble};
 use crate::Result;
 
 /// Reclaim terminal outbox rows until `shutdown` is cancelled.
@@ -20,49 +20,62 @@ use crate::Result;
 ///
 /// Returns `Err` only for a configuration that can never succeed. A failed sweep is
 /// logged and retried, because reclaiming disk must never be the thing that takes a
-/// relay host down.
+/// relay host down. Failures are paced by [`FailurePacing::default`];
+/// [`run_purger_paced`] takes another.
 pub async fn run_purger(
     pool: PgPool,
     table: OutboxTable,
     cfg: PurgeConfig,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    run_purger_paced(pool, table, cfg, FailurePacing::default(), shutdown).await
+}
+
+/// [`run_purger`], with its waits between failed sweeps set by `pacing`.
+pub async fn run_purger_paced(
+    pool: PgPool,
+    table: OutboxTable,
+    cfg: PurgeConfig,
+    pacing: FailurePacing,
+    shutdown: CancellationToken,
+) -> Result<()> {
     cfg.validate()?;
 
-    let metrics = SchedulerMetrics::new("purger", table.descriptor.message_type.as_str());
+    let message_type = table.descriptor.message_type.as_str();
+    let metrics = SchedulerMetrics::new("purger", message_type);
+    let mut trouble = Trouble::new(
+        "outbox retention sweep",
+        message_type,
+        pacing,
+        cfg.poll_interval,
+    );
 
     loop {
         if shutdown.is_cancelled() {
             break;
         }
 
-        let deleted = match purge_outbox_once(&pool, &table, &cfg).await {
+        let wait = match purge_outbox_once(&pool, &table, &cfg).await {
             Ok(stats) => {
                 metrics.cycle();
+                trouble.succeeded();
                 metrics.rows(
                     "deleted",
                     usize::try_from(stats.deleted).unwrap_or(usize::MAX),
                 );
                 if stats.deleted > 0 {
                     tracing::debug!(deleted = stats.deleted, "outbox retention batch reclaimed");
+                    continue;
                 }
-                stats.deleted
+                cfg.poll_interval
             }
             Err(err) => {
                 metrics.error();
-                tracing::error!(
-                    error = %err,
-                    "outbox retention sweep failed; retrying after poll interval"
-                );
-                0
+                trouble.failed(&err)
             }
         };
 
-        if deleted > 0 {
-            continue;
-        }
-
-        if !sleep_or_shutdown(cfg.poll_interval, &shutdown).await {
+        if !sleep_or_shutdown(wait, &shutdown).await {
             break;
         }
     }

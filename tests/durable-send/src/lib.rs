@@ -18,13 +18,16 @@ use std::error::Error as StdError;
 
 mod containers;
 mod fixtures;
+mod said;
 
 pub use containers::{
-    postgres, postgres_for_suite, redpanda, TestPostgres, CONTAINER_LABEL_MANAGED_BY,
-    CONTAINER_LABEL_MANAGED_BY_VALUE, CONTAINER_LABEL_PROJECT, CONTAINER_LABEL_PROJECT_VALUE,
-    CONTAINER_LABEL_SERVICE, CONTAINER_LABEL_SUITE, CONTAINER_LABEL_SUITE_VALUE,
+    postgres, postgres_for_suite, redpanda, restartable_postgres, TestPostgres,
+    CONTAINER_LABEL_MANAGED_BY, CONTAINER_LABEL_MANAGED_BY_VALUE, CONTAINER_LABEL_PROJECT,
+    CONTAINER_LABEL_PROJECT_VALUE, CONTAINER_LABEL_SERVICE, CONTAINER_LABEL_SUITE,
+    CONTAINER_LABEL_SUITE_VALUE,
 };
 pub use fixtures::{KeylessProduct, ProductSnapshot, RegionalProduct};
+pub use said::Said;
 
 use kafkaman_config::Config;
 use kafkaman_core::{IdempotencyIdentity, IdempotencyKey};

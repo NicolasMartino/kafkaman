@@ -6493,3 +6493,95 @@ environment of a host can run its own copy of every topic on one shared broker.
 Pages affected: `wiki/compatibility/topic-convergence-api.compat.md`,
 `wiki/specs/entity-first-propagation.spec.md`, `wiki/index.md`, `wiki/log.md`,
 and `kafkaman.example.toml`.
+
+## [2027-01-01] update | ingest takes a failed record again
+
+A turn of `RdkafkaConsumer::ingest_once` that ended before its offset commit left
+the client behind its record, and the next record's commit acknowledged both:
+every database outage lost records with no lag to show for it. The turn now seeks
+back to its record, also when it is dropped or panics; a consumer that cannot go
+back takes nothing behind the record. With that, a record Postgres can never hold
+(a NUL, a value over a fixed limit) would stop its partition, so it is
+quarantined, and a record that is skipped again counts once for the breaker.
+
+Shown in `redpanda_full_loop/storage_failures.rs`, six tests against a real
+broker and database: all fail without the repair and pass with it. In the outage
+test (200 records on three partitions, the database stopped four times, a second
+member joining and leaving) 23 records were lost before; now none is missing,
+none is applied twice and each partition is stored in order. The whole full-loop
+binary passes, 20 tests.
+
+Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
+`wiki/specs/m3-durable-receive.spec.md`,
+`wiki/decisions/ingest-poison-quarantine-policy.decision.md`, `wiki/index.md`,
+`wiki/log.md`.
+
+## [2027-01-01] update | loops wait longer and say a failure once
+
+The relay, dispatcher, purger and ingester tried again at a fixed pace and wrote
+an error line for each try. They now double the wait up to `[loops]
+max_failure_wait` (five seconds by default), log once that they fail and once
+that they go on, and log a failure in other words as its own. The queue sampler
+keeps its interval and says so once. Additive: new `_paced` functions and
+`RdkafkaConsumer::with_failure_pacing` take the setting, because the loops'
+config structs are built as literals by adopters and a new field would break them.
+
+`tests/durable-send/tests/loop_failure_pacing.rs` stops the database under the
+three worker loops, and `redpanda_full_loop/storage_failures.rs` refuses a row
+under the ingester; both count the lines.
+
+Pages affected: `wiki/compatibility/loop-failure-pacing.compat.md`,
+`wiki/specs/m3-durable-receive.spec.md`, `wiki/index.md`, `wiki/log.md`, and
+`kafkaman.example.toml`.
+
+## [2027-01-01] update | going back is the next turn's work, and quarantine needs proof
+
+A review of the repair above found four faults in it, all mended:
+
+- A seek that failed while the partition was still held was only remembered, and
+  the next turn waited for a record first. Behind the last record of a partition
+  none comes, so it was never taken again. What is owed is now settled before
+  anything is received.
+- Dropping a turn sought there and then, and blocked its executor while the
+  client was late. It now only notes the offset; the next turn goes back on a
+  blocking thread. Both are one mechanism, `client.rs`.
+- A SQLSTATE alone had a record quarantined. `54000` is also a database short of
+  MultiXacts, and a good record would have been set aside for good. Of what only
+  the insert finds out, a record is now quarantined for one reason: it is seen to
+  hold a NUL. Every other refusal holds the partition and is tried again.
+- The breaker remembered only the last record it counted, so two partitions whose
+  commits failed in turn tripped it with two records. It now keeps the records of
+  the streak.
+
+`Error::BehindUnstoredRecord`, never released, is replaced by
+`Error::CannotGoBack`; `Error::HoldsNul` is new. Each fault has a test that fails
+when its repair is taken out, and so have a partition that is lost and given back
+and a gap in the offsets.
+
+Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
+`wiki/specs/m3-durable-receive.spec.md`,
+`wiki/decisions/ingest-poison-quarantine-policy.decision.md`, `wiki/index.md`,
+`wiki/log.md`.
+
+## [2027-01-01] update | how a partition that waits is freed
+
+The compatibility note said that an entity key too long for its index holds its
+partition. It does not: the received table has no index on the key. Tried on
+Postgres with a key of 12,800 characters: the received row was stored, a table
+with the key as its primary key, as the cache has it, refused it with `54000`. The
+note now says so, and how an operator frees a partition that does wait.
+
+Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
+`wiki/log.md`.
+
+## [2027-01-01] update | a client that does not answer no longer holds up the host's end
+
+Going back ran on a blocking thread of the runtime. The seek is bounded, but the
+question whether the partition is still held is not, and neither is closing the
+client, which could fall to that thread. A runtime waits for its blocking threads
+when it ends, so a client that did not answer could have kept the host from
+ending. Going back now runs on a thread outside the runtime, one at a time.
+`a_runtime_ends_while_going_back_is_still_blocked` in `client.rs` shows it.
+
+Pages affected: `wiki/compatibility/ingest-takes-failed-record-again.compat.md`,
+`wiki/log.md`.

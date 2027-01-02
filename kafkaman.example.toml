@@ -108,6 +108,17 @@ multiplier = 1.5
 errors_limit = 32
 dlq = "table"
 
+# OPTIONAL. How every loop (relay, purger, ingester, dispatcher) goes on while the
+# database or the broker is away. The first wait is the loop's own, its
+# `poll_interval` or `relay.retry_after` for the ingester, and each further one is
+# twice the last. A loop that fails is logged once and once when it works again;
+# a failure in other words is logged too, and every try is still counted.
+[loops]
+# The longest wait, and so also how late a loop may notice that all is well again.
+# A loop whose own wait is longer keeps its own. "0s" keeps every wait at the
+# loop's own. Default 5s.
+max_failure_wait = "5s"
+
 # OPTIONAL. Governs kafkaman's tracing events, OpenTelemetry metric warning
 # thresholds, and admin-route stuck/age detection. Omit the whole section to use
 # quiet production defaults. The host application still owns the tracing

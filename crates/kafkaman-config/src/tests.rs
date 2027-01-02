@@ -3,6 +3,7 @@
 mod config_file;
 mod dispatcher;
 mod duration;
+mod loops;
 mod observability;
 mod retention;
 mod retry;

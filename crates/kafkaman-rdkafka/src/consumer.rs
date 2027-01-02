@@ -1,9 +1,12 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kafkaman_config::KafkaTraceHandoff;
-use kafkaman_core::{Envelope, InstrumentDb, KafkaMessage, ProblemType, ReceivedIngestFailureKind};
+use kafkaman_core::{
+    Envelope, FailurePacer, FailurePacing, InstrumentDb, KafkaMessage, PacedFailure, ProblemType,
+    ReceivedIngestFailureKind,
+};
 use kafkaman_sqlx::{
     insert_received_ingest_failure, insert_received_with_outcome, ReceivedInsertOutcome,
     ReceivedTable, ResolvedConfig,
@@ -17,6 +20,7 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use crate::client::{locked, Client};
 #[cfg(feature = "internal-hooks")]
 use crate::hooks::{IngestCommitEvent, PostDurableWriteObserver};
 use crate::ingest_record::{ingest_failure_record, record_envelope, RecordHeaders};
@@ -42,6 +46,69 @@ impl RecordLocation {
             partition: message.partition(),
             offset: message.offset(),
         }
+    }
+}
+
+/// A record that was taken and is not acknowledged yet.
+///
+/// Dropping this leaves the record owed, which covers every way a turn can end
+/// before its commit: an error, a panic, and a caller who stops waiting for it.
+struct Unacknowledged<'a> {
+    client: &'a Client,
+    topic: &'a str,
+    at: RecordLocation,
+    acknowledged: bool,
+}
+
+impl Drop for Unacknowledged<'_> {
+    fn drop(&mut self) {
+        if !self.acknowledged {
+            self.client
+                .owe(self.topic, self.at.partition, self.at.offset);
+        }
+    }
+}
+
+/// How the storing of records goes, over the turns of one loop.
+struct Storing {
+    pacer: FailurePacer,
+    /// The record of the last turn, if it received one.
+    took: Option<RecordLocation>,
+    /// How that record's storing failed.
+    failed: Option<PacedFailure>,
+}
+
+impl Storing {
+    fn new(pacer: FailurePacer) -> Self {
+        Self {
+            pacer,
+            took: None,
+            failed: None,
+        }
+    }
+
+    /// Note a failure. True when it is no repetition.
+    ///
+    /// A row the database refuses is its partition's trouble, and the next
+    /// partition's is another. A database that is away is the loop's, whichever
+    /// record met it.
+    fn failed(&mut self, partition: Option<i32>, err: &Error) -> bool {
+        let about = partition
+            .filter(|_| err.refuses_the_row())
+            .map_or_else(String::new, Self::about);
+        let failed = self.pacer.failed(&about, &err.to_string());
+        self.failed = Some(failed);
+        failed.new
+    }
+
+    /// Note a success, which ends both kinds of trouble. True when nothing fails
+    /// any more and something did.
+    fn succeeded(&mut self, partition: i32) -> bool {
+        self.pacer.succeeded("") | self.pacer.succeeded(&Self::about(partition))
+    }
+
+    fn about(partition: i32) -> String {
+        format!("partition {partition}")
     }
 }
 
@@ -107,12 +174,14 @@ impl ProblemType for Refusal {
 }
 
 pub struct RdkafkaConsumer {
-    consumer: StreamConsumer,
-    /// Poison-free by construction: a `Mutex` here forced two `.expect()` calls
-    /// on a library path, and the counter needs no invariant beyond monotonic
-    /// increment-and-read.
-    consecutive_skips: Arc<AtomicUsize>,
+    /// Shared with the thread that goes back.
+    client: Arc<Client>,
+    /// The records skipped since one was last stored. Records rather than a
+    /// count: one that is taken again is still one, also when two partitions
+    /// take turns at it.
+    skipped: Mutex<BTreeSet<(String, i32, i64)>>,
     max_consecutive_skips: usize,
+    failure_pacing: FailurePacing,
     #[cfg(feature = "internal-hooks")]
     post_durable_write_observer: Option<Arc<PostDurableWriteObserver>>,
 }
@@ -122,10 +191,7 @@ impl std::fmt::Debug for RdkafkaConsumer {
     /// state, which is what an operator debugging a stalled ingest needs.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RdkafkaConsumer")
-            .field(
-                "consecutive_skips",
-                &self.consecutive_skips.load(Ordering::Relaxed),
-            )
+            .field("consecutive_skips", &locked(&self.skipped).len())
             .field("max_consecutive_skips", &self.max_consecutive_skips)
             .finish_non_exhaustive()
     }
@@ -136,9 +202,10 @@ impl RdkafkaConsumer {
 
     pub fn new(consumer: StreamConsumer) -> Self {
         Self {
-            consumer,
-            consecutive_skips: Arc::new(AtomicUsize::new(0)),
+            client: Arc::new(Client::new(consumer)),
+            skipped: Mutex::default(),
             max_consecutive_skips: Self::DEFAULT_MAX_CONSECUTIVE_SKIPS,
+            failure_pacing: FailurePacing::default(),
             #[cfg(feature = "internal-hooks")]
             post_durable_write_observer: None,
         }
@@ -146,6 +213,22 @@ impl RdkafkaConsumer {
 
     pub fn with_max_consecutive_skips(mut self, max_consecutive_skips: usize) -> Self {
         self.max_consecutive_skips = max_consecutive_skips.max(1);
+        self
+    }
+
+    /// How [`Self::run_ingester`] waits between failed tries.
+    pub fn with_failure_pacing(mut self, failure_pacing: FailurePacing) -> Self {
+        self.failure_pacing = failure_pacing;
+        self
+    }
+
+    #[cfg(feature = "internal-hooks")]
+    #[doc(hidden)]
+    pub fn with_seek_observer<F>(self, hook: F) -> Self
+    where
+        F: Fn(i32, i64) -> bool + Send + Sync + 'static,
+    {
+        *locked(&self.client.seek_observer) = Some(Box::new(hook));
         self
     }
 
@@ -173,7 +256,7 @@ impl RdkafkaConsumer {
     }
 
     pub fn subscribe(&self, topics: &[&str]) -> Result<()> {
-        self.consumer.subscribe(topics)?;
+        self.client.consumer.subscribe(topics)?;
         Ok(())
     }
 
@@ -182,15 +265,54 @@ impl RdkafkaConsumer {
     /// The offset is committed only after the receive row has committed, so a
     /// crash anywhere in between redelivers rather than loses. Redelivery is
     /// safe because the insert deduplicates on the idempotency key.
+    ///
+    /// A turn that fails, or whose future is dropped, puts the consumer back to
+    /// its record, so the next turn takes the same one and no later record can
+    /// acknowledge it. That holds for the breaker too: after
+    /// [`Error::ConsecutiveSkipLimitExceeded`] the record that tripped it is
+    /// taken again. A record the database keeps refusing therefore holds its
+    /// partition until the refusal ends, unless the record itself is the reason,
+    /// in which case it is quarantined. One turn at a time: two at once on the
+    /// same consumer would acknowledge each other's records.
     pub async fn ingest_once<P>(&self, pool: &PgPool, cfg: &ResolvedConfig) -> Result<IngestStats>
+    where
+        P: KafkaMessage + DeserializeOwned + Serialize,
+    {
+        let pacer = self.failure_pacing.pacer(Duration::ZERO);
+        self.turn::<P>(pool, cfg, &mut Storing::new(pacer)).await
+    }
+
+    /// [`Self::ingest_once`], as one of several whose failures belong together.
+    async fn turn<P>(
+        &self,
+        pool: &PgPool,
+        cfg: &ResolvedConfig,
+        storing: &mut Storing,
+    ) -> Result<IngestStats>
     where
         P: KafkaMessage + DeserializeOwned + Serialize,
     {
         // The registered topic, prefix included, resolved before a record is
         // taken: an unregistered type fails here without consuming anything.
         let topic = cfg.descriptor_for::<P>()?.topic;
-        let message = self.consumer.recv().await?;
+        storing.took = None;
+        // Before anything is received: behind an owed record there may be no
+        // other, and `recv` would wait for one.
+        if let Err(err) = self.client.go_back().await {
+            storing.failed(None, &err);
+            return Err(err);
+        }
+        let message = self.client.consumer.recv().await?;
         let at = RecordLocation::of(&message);
+        storing.took = Some(at);
+        // Declared after the message and so dropped before it, and armed before
+        // anything that can fail.
+        let mut taken = Unacknowledged {
+            client: &self.client,
+            topic: message.topic(),
+            at,
+            acknowledged: false,
+        };
         // Headers are readable before the payload is, and that is what lets the
         // span open before the work it describes. Decoding first put the decode
         // cost outside the span and put a record that *failed* to decode outside
@@ -211,6 +333,8 @@ impl RdkafkaConsumer {
             .ingest_decoded::<P>(pool, cfg, &message, at, &topic, &headers, trace)
             .instrument(span.clone())
             .await;
+        // Every `Ok` has committed its offset.
+        taken.acknowledged = result.is_ok();
         match &result {
             // Both arms are failures worth reporting, and only one of them is an
             // `Err`. A refusal is absorbed by design — that is what keeps the
@@ -221,7 +345,15 @@ impl RdkafkaConsumer {
                     kafkaman_core::record_exception(&span, refusal);
                 }
             }
-            Err(err) => kafkaman_core::record_exception(&span, err),
+            // The same failure is one exception to a loop, however often
+            // the record is taken again. The span is marked failed each time.
+            Err(err) => {
+                if storing.failed(Some(at.partition), err) {
+                    kafkaman_core::record_exception(&span, err);
+                } else {
+                    kafkaman_core::record_error(&span, err);
+                }
+            }
         }
         result.map(|outcome| outcome.stats)
     }
@@ -233,7 +365,9 @@ impl RdkafkaConsumer {
     /// most likely thing to be slow there, and the least visible.
     #[tracing::instrument(level = "info", target = "kafkaman::internal", skip_all)]
     fn commit_record(&self, message: &BorrowedMessage<'_>) -> Result<()> {
-        self.consumer.commit_message(message, CommitMode::Sync)?;
+        self.client
+            .consumer
+            .commit_message(message, CommitMode::Sync)?;
         Ok(())
     }
 
@@ -318,7 +452,14 @@ impl RdkafkaConsumer {
         .await
         {
             Ok(outcome) => outcome,
-            Err(err @ kafkaman_sqlx::Error::ApplicationPanicked { .. }) => {
+            Err(err) => {
+                let err = Error::of_insert(err, envelope);
+                // The same policy as for a record that does not decode: one the
+                // database can never hold is set aside, and anything else is
+                // the database's trouble and is tried again.
+                let Some(kind) = err.ingest_failure_kind() else {
+                    return Err(err);
+                };
                 let _ = tx
                     .rollback()
                     .instrument_db(kafkaman_core::db_span!(
@@ -328,17 +469,9 @@ impl RdkafkaConsumer {
                     ))
                     .await;
                 return self
-                    .quarantine::<P>(
-                        pool,
-                        cfg,
-                        message,
-                        at,
-                        ReceivedIngestFailureKind::InvalidPayload,
-                        err.to_string(),
-                    )
+                    .quarantine::<P>(pool, cfg, message, at, kind, err.to_string())
                     .await;
             }
-            Err(err) => return Err(err.into()),
         };
 
         // Rendered once rather than at each of the two places that need it: the
@@ -376,9 +509,9 @@ impl RdkafkaConsumer {
         // unparseable record: a producer emitting colliding ids is as stuck as
         // one emitting malformed payloads.
         if conflicted {
-            self.count_skip(at)?;
+            self.count_skip(message.topic(), at)?;
         } else {
-            self.consecutive_skips.store(0, Ordering::Relaxed);
+            locked(&self.skipped).clear();
         }
 
         #[cfg(feature = "internal-hooks")]
@@ -449,7 +582,7 @@ impl RdkafkaConsumer {
 
         // Before the Kafka offset commit: a tripped breaker must leave the offset
         // uncommitted, so the operator's fix is not raced by the loop moving on.
-        self.count_skip(at)?;
+        self.count_skip(message.topic(), at)?;
         self.commit_record(message)?;
 
         let stats = IngestStats {
@@ -466,9 +599,13 @@ impl RdkafkaConsumer {
     }
 
     /// Count one skip against the poison breaker, failing when it trips.
-    fn count_skip(&self, at: RecordLocation) -> Result<()> {
-        let skips = self.consecutive_skips.fetch_add(1, Ordering::Relaxed) + 1;
-        if skips >= self.max_consecutive_skips {
+    fn count_skip(&self, topic: &str, at: RecordLocation) -> Result<()> {
+        let mut skipped = locked(&self.skipped);
+        // At the limit the record is not committed, so the set ends there.
+        if skipped.len() < self.max_consecutive_skips {
+            skipped.insert((topic.to_owned(), at.partition, at.offset));
+        }
+        if skipped.len() >= self.max_consecutive_skips {
             return Err(Error::ConsecutiveSkipLimitExceeded {
                 limit: self.max_consecutive_skips,
                 partition: at.partition,
@@ -480,7 +617,10 @@ impl RdkafkaConsumer {
 
     /// Runs the receive ingester until `shutdown` is cancelled or the poison breaker trips.
     ///
-    /// Transient Kafka/SQL errors are logged and retried after `retry_delay`. Deterministic
+    /// Transient Kafka/SQL errors are retried with the same record: nothing is passed over,
+    /// however long the database is away. The first wait is `retry_delay` and later ones go by
+    /// [`Self::with_failure_pacing`]. A failure is logged once, and once more when the loop
+    /// goes on; `transient_errors` and the error counter count every try. Deterministic
     /// poison records are handled by [`Self::ingest_once`]; if the consecutive skip limit is
     /// reached, the breaker error is returned without committing the breaker record.
     pub async fn run_ingester<P>(
@@ -503,15 +643,33 @@ impl RdkafkaConsumer {
         let topic = cfg.descriptor_for::<P>()?.topic;
         let metrics = IngestMetrics::new(P::MESSAGE_TYPE, topic);
 
+        // The client queues an error for each of its own tries of a broker that is
+        // away. Those are read at the first, short wait: at a longer one they
+        // would still be being read long after the broker is back.
+        let mut receiving = self.failure_pacing.pacer(retry_delay);
+        let mut storing = Storing::new(self.failure_pacing.pacer(retry_delay));
+
         loop {
             let result = tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => return Ok(loop_stats),
-                result = self.ingest_once::<P>(pool, cfg) => result,
+                result = self.turn::<P>(pool, cfg, &mut storing) => result,
             };
 
+            if storing.took.is_some() && receiving.succeeded("") {
+                tracing::info!(
+                    message_type = P::MESSAGE_TYPE,
+                    "Kafka ingest receives again"
+                );
+            }
             match result {
                 Ok(stats) => {
+                    if storing.succeeded(stats.partition) {
+                        tracing::info!(
+                            message_type = P::MESSAGE_TYPE,
+                            "Kafka ingest goes on again"
+                        );
+                    }
                     // The per-record result is reported by `ingest_once`, inside
                     // the span that produced it. Reporting it here instead put
                     // the line outside every span the record has, which is where
@@ -527,15 +685,41 @@ impl RdkafkaConsumer {
                 Err(err) => {
                     loop_stats.transient_errors += 1;
                     metrics.error("transient");
-                    tracing::error!(
-                        error = %err,
-                        retry_delay_ms = retry_delay.as_millis() as u64,
-                        "Kafka ingest failed; retrying"
+                    // `None`: nothing was received.
+                    let paced = storing.failed.take();
+                    let new = paced.map_or_else(
+                        || receiving.failed("", &err.to_string()).new,
+                        |paced| paced.new,
                     );
+                    let wait = paced.map_or(retry_delay, |paced| paced.wait);
+                    let (partition, offset) = (
+                        storing.took.map(|at| at.partition),
+                        storing.took.map(|at| at.offset),
+                    );
+                    let retry_ms = wait.as_millis() as u64;
+                    if new {
+                        tracing::error!(
+                            error = %err,
+                            message_type = P::MESSAGE_TYPE,
+                            partition,
+                            offset,
+                            retry_ms,
+                            "Kafka ingest failed; retrying until it goes on"
+                        );
+                    } else {
+                        tracing::debug!(
+                            error = %err,
+                            message_type = P::MESSAGE_TYPE,
+                            partition,
+                            offset,
+                            retry_ms,
+                            "Kafka ingest failed again"
+                        );
+                    }
                     tokio::select! {
                         biased;
                         _ = shutdown.cancelled() => return Ok(loop_stats),
-                        _ = tokio::time::sleep(retry_delay) => {}
+                        _ = tokio::time::sleep(wait) => {}
                     }
                 }
             }
@@ -626,5 +810,32 @@ fn report_ingest_result(stats: &IngestStats) {
             committed = stats.committed,
             "Kafka ingest stored record"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skip(consumer: &RdkafkaConsumer, topic: &str, partition: i32, offset: i64) -> Result<()> {
+        consumer.count_skip(topic, RecordLocation { partition, offset })
+    }
+
+    #[tokio::test]
+    async fn two_partitions_that_take_turns_are_two_skips() {
+        let consumer = RdkafkaConsumer::from_brokers("127.0.0.1:1", "nobody")
+            .unwrap()
+            .with_max_consecutive_skips(3);
+        for _ in 0..4 {
+            skip(&consumer, "orders", 0, 5).unwrap();
+            skip(&consumer, "orders", 1, 5).unwrap();
+        }
+        // The third record trips it, each time it is taken.
+        for _ in 0..2 {
+            assert!(matches!(
+                skip(&consumer, "returns", 0, 5),
+                Err(Error::ConsecutiveSkipLimitExceeded { offset: 5, .. })
+            ));
+        }
     }
 }

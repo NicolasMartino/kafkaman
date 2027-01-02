@@ -14,7 +14,7 @@ added MSRV, lockfile, and advisory gates, made the crates publishable, and split
 remains outside the M7 implementation milestone; the ordering it needs is
 recorded in `just publish-order`. A Kafka broker authentication proposal is open
 for review; nothing is implemented against it.
-Updated: 2026-10-09
+Updated: 2027-01-01
 
 One-line: A Rust library plus optional worker runtime for Kafka-backed
 distributed caches of compact domain entity snapshots, using Postgres as the
@@ -328,6 +328,15 @@ durable entity propagation ledger and local cache store.
   list, `[recovery]` paces it and caps redrives, `Config::with_schema` and
   `Config::with_worker_id` override per deployment, and the table probe now
   requires schema `USAGE`. Status: Implemented.
+- [compatibility/ingest-takes-failed-record-again.compat.md](compatibility/ingest-takes-failed-record-again.compat.md)
+  - A turn that could not store its record goes back to it. Before, the next
+  record's commit acknowledged it, and every database outage lost records with
+  no lag to show for it. Adds `Error::CannotGoBack` and `Error::HoldsNul`.
+  Status: Active.
+- [compatibility/loop-failure-pacing.compat.md](compatibility/loop-failure-pacing.compat.md)
+  - Additive: a loop that fails waits longer each time, up to `[loops]
+  max_failure_wait`, and logs once that it fails and once that it goes on.
+  Status: Active.
 
 ## Decisions
 

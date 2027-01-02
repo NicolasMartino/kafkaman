@@ -5,7 +5,8 @@ use kafkaman_config::{
     TopicsSection,
 };
 use kafkaman_core::{
-    DispatcherConfig, KafkaMessage, MessageDescriptor, RelayConfig, SqlIdentifier, TopicMode,
+    DispatcherConfig, FailurePacing, KafkaMessage, MessageDescriptor, RelayConfig, SqlIdentifier,
+    TopicMode,
 };
 
 use crate::{Error, Result};
@@ -25,6 +26,8 @@ pub struct ResolvedConfig {
     /// `poll_interval` falls back to the relay's when `[dispatcher]` does not
     /// set one, which is what the dispatcher read before the section existed.
     pub dispatcher: DispatcherConfig,
+    /// How the loops go on while what they need is away.
+    pub failure_pacing: FailurePacing,
     pub retry: RetryConfig,
     pub observability: ObservabilityConfig,
     /// What boot may do about the topics the registered types declare.
@@ -57,6 +60,7 @@ impl ResolvedConfig {
             schema,
             relay: RelayConfig::default(),
             dispatcher: DispatcherConfig::default(),
+            failure_pacing: FailurePacing::default(),
             retry: RetryConfig::default(),
             observability: ObservabilityConfig::default(),
             topics: TopicMode::default(),
@@ -179,6 +183,14 @@ impl ResolvedConfig {
             (Ok(_), None) => None,
         };
 
+        let failure_pacing = match cfg.loops() {
+            Ok(section) => Some(section.into_failure_pacing()),
+            Err(err) => {
+                issues.push(err.into());
+                None
+            }
+        };
+
         // Absent is not the same as off: `topics()` supplies `verify` for a
         // missing section, and only an unparseable one lands here as an issue.
         //
@@ -242,6 +254,7 @@ impl ResolvedConfig {
         let mut resolved = Self::new(schema)
             .with_relay(relay.ok_or_else(|| missing("relay"))?)
             .with_dispatcher(dispatcher.ok_or_else(|| missing("dispatcher"))?)
+            .with_failure_pacing(failure_pacing.ok_or_else(|| missing("loops"))?)
             .with_retry(retry.ok_or_else(|| missing("retry"))?)
             .with_observability(observability.ok_or_else(|| missing("observability"))?)
             .with_topics(topics.ok_or_else(|| missing("topics"))?);
@@ -319,6 +332,11 @@ impl ResolvedConfig {
 
     pub fn with_dispatcher(mut self, dispatcher: DispatcherConfig) -> Self {
         self.dispatcher = dispatcher;
+        self
+    }
+
+    pub fn with_failure_pacing(mut self, failure_pacing: FailurePacing) -> Self {
+        self.failure_pacing = failure_pacing;
         self
     }
 

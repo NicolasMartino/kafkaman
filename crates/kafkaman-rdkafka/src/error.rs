@@ -49,6 +49,21 @@ pub enum Error {
     #[error("Kafka record arrived on topic `{actual}` while `{expected}` was expected")]
     UnexpectedTopic { expected: String, actual: String },
 
+    /// The client could not be moved back to a record that is not stored.
+    /// Nothing is received meanwhile, and going back is tried again.
+    #[error(
+        "could not go back to partition {partition} offset {offset}, which is not stored: {source}"
+    )]
+    CannotGoBack {
+        partition: i32,
+        offset: i64,
+        source: Box<rdkafka::error::KafkaError>,
+    },
+
+    /// The record holds a NUL, which Postgres has in neither `jsonb` nor `text`.
+    #[error("the record holds a NUL, which Postgres cannot store: {0}")]
+    HoldsNul(Box<kafkaman_sqlx::Error>),
+
     #[error(
         "consecutive ingest skip limit {limit} reached at partition {partition} offset {offset}"
     )]
@@ -83,17 +98,91 @@ impl Error {
             Error::Serde(_) => Some(ReceivedIngestFailureKind::InvalidPayload),
             Error::InvalidHeader { .. } => Some(ReceivedIngestFailureKind::InvalidHeader),
             Error::UnexpectedTopic { .. } => Some(ReceivedIngestFailureKind::UnexpectedTopic),
+            Error::HoldsNul(_) => Some(ReceivedIngestFailureKind::InvalidPayload),
             Error::Kafka(_)
             | Error::Sqlx(_)
             | Error::Database(_)
             | Error::Delivery(_)
             | Error::Core(_)
             | Error::TopicAdmin { .. }
+            | Error::CannotGoBack { .. }
             | Error::ConsecutiveSkipLimitExceeded { .. } => None,
             #[cfg(feature = "internal-hooks")]
             Error::Observer(_) => None,
         }
     }
+}
+
+impl Error {
+    /// Whether the database was there and refused this one row: a data exception,
+    /// a broken constraint, or a limit.
+    pub(crate) fn refuses_the_row(&self) -> bool {
+        let (Error::Database(err) | Error::Sqlx(kafkaman_sqlx::Error::Sqlx(err))) = self else {
+            return false;
+        };
+        err.as_database_error()
+            .and_then(|err| err.code())
+            .is_some_and(|code| {
+                ["22", "23", "54"]
+                    .iter()
+                    .any(|class| code.starts_with(class))
+            })
+    }
+}
+
+impl Error {
+    /// Why a record's row could not be inserted.
+    ///
+    /// A failed record is taken again until it is stored, so one that can never
+    /// be stored has to be told apart or it stops its partition. Only what the
+    /// record itself proves counts, because the other mistake is worse: a good
+    /// record set aside for good. A SQLSTATE proves nothing by itself. The codes
+    /// for a NUL also stand for a character the database's encoding lacks, and
+    /// the one for a value over a limit also for a database short of MultiXacts;
+    /// an operator can mend both. A panic while the row is made is the adopter's
+    /// code, which a deployment mends. Whatever is not proved is tried again, and
+    /// shows as a loop that fails and a partition whose lag grows.
+    pub(crate) fn of_insert<P: serde::Serialize>(
+        err: kafkaman_sqlx::Error,
+        envelope: &kafkaman_core::Envelope<P>,
+    ) -> Self {
+        let code = match &err {
+            kafkaman_sqlx::Error::Sqlx(sqlx::Error::Database(err)) => err.code(),
+            _ => None,
+        };
+        // `untranslatable_character` in `jsonb`, `character_not_in_repertoire`
+        // in `text`.
+        if matches!(code.as_deref(), Some("22P05" | "22021")) && holds_nul(envelope) {
+            return Self::HoldsNul(Box::new(err));
+        }
+        err.into()
+    }
+}
+
+/// Whether a value the producer sent holds a NUL. Asked only after a refusal, so
+/// that no good record pays for it.
+pub(crate) fn holds_nul<P: serde::Serialize>(envelope: &kafkaman_core::Envelope<P>) -> bool {
+    fn within(value: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => text.contains('\0'),
+            Value::Array(items) => items.iter().any(within),
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(name, value)| name.contains('\0') || within(value)),
+            Value::Null | Value::Bool(_) | Value::Number(_) => false,
+        }
+    }
+    let source = envelope
+        .idempotency_key
+        .as_ref()
+        .and_then(|key| key.source.as_ref());
+    envelope
+        .headers
+        .iter()
+        .any(|(name, value)| name.contains('\0') || value.contains('\0'))
+        || source.is_some_and(|source| within(source.value()))
+        || serde_json::to_value(&envelope.payload).is_ok_and(|payload| within(&payload))
 }
 
 impl kafkaman_core::ProblemType for Error {
@@ -105,13 +194,16 @@ impl kafkaman_core::ProblemType for Error {
             Self::Sqlx(error) => error.problem_type(),
             Self::Core(error) => error.problem_type(),
 
-            Self::Kafka(_) | Self::Database(_) => problem::INFRASTRUCTURE,
+            Self::Kafka(_) | Self::Database(_) | Self::CannotGoBack { .. } => {
+                problem::INFRASTRUCTURE
+            }
             #[cfg(feature = "internal-hooks")]
             Self::Observer(_) => problem::INFRASTRUCTURE,
 
-            Self::Serde(_) | Self::MissingPayload | Self::InvalidHeader { .. } => {
-                problem::INVALID_PAYLOAD
-            }
+            Self::Serde(_)
+            | Self::HoldsNul(_)
+            | Self::MissingPayload
+            | Self::InvalidHeader { .. } => problem::INVALID_PAYLOAD,
 
             Self::PayloadPanicked(_) => problem::APPLICATION_PANICKED,
             Self::MissingIdempotencyKey => problem::IDEMPOTENCY,

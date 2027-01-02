@@ -48,7 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use kafkaman_core::{OutboxStatus, ReceiveStatus};
+use kafkaman_core::{FailurePacing, OutboxStatus, ReceiveStatus};
 use kafkaman_sqlx::{outbox_status_summary, received_status_summary, OutboxTable, ReceivedTable};
 use opentelemetry::metrics::{AsyncInstrument, ObservableGauge};
 use opentelemetry::{global, KeyValue};
@@ -56,7 +56,7 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
-use crate::run_loop::sleep_or_shutdown;
+use crate::run_loop::{sleep_or_shutdown, Trouble};
 use crate::{Error, Result};
 
 /// How the queue-depth sampler paces itself.
@@ -283,13 +283,26 @@ pub async fn run_queue_metrics(
     // binds the instruments to the installed meter provider; on every later one
     // it is a lookup.
     let shared = &registration().snapshot;
+    let mut trouble = Trouble::new(
+        "queue metrics refresh",
+        "all",
+        FailurePacing::default(),
+        cfg.refresh_interval,
+    );
 
     loop {
         if shutdown.is_cancelled() {
             break;
         }
 
-        refresh(&pool, &outbox_tables, &received_tables, &cfg, shared).await;
+        let refreshed = refresh(&pool, &outbox_tables, &received_tables, &cfg, shared).await;
+        // Only for what is said: the interval is the same either way.
+        match refreshed {
+            Ok(()) => trouble.succeeded(),
+            Err(err) => {
+                trouble.failed(&err);
+            }
+        }
 
         if !sleep_or_shutdown(cfg.refresh_interval, &shutdown).await {
             break;
@@ -299,7 +312,7 @@ pub async fn run_queue_metrics(
     Ok(())
 }
 
-/// Run one bounded refresh and publish it, or log why it did not happen.
+/// Run one bounded refresh and publish it, or return why it did not happen.
 ///
 /// Failures deliberately leave the previous snapshot in place with its original
 /// timestamp, so the depths keep their last known values and
@@ -314,7 +327,7 @@ async fn refresh(
     received_tables: &[ReceivedTable],
     cfg: &QueueMetricsConfig,
     shared: &Mutex<Snapshot>,
-) {
+) -> std::result::Result<(), String> {
     let collected = tokio::time::timeout(
         cfg.query_timeout,
         collect(pool, outbox_tables, received_tables, cfg.max_queue_age),
@@ -323,20 +336,8 @@ async fn refresh(
 
     let (outbox, received) = match collected {
         Ok(Ok(samples)) => samples,
-        Ok(Err(err)) => {
-            tracing::error!(
-                error = %err,
-                "queue metrics refresh failed; the previous sample stands and its age keeps climbing"
-            );
-            return;
-        }
-        Err(_) => {
-            tracing::warn!(
-                timeout_ms = cfg.query_timeout.as_millis(),
-                "queue metrics refresh timed out; the previous sample stands and its age keeps climbing"
-            );
-            return;
-        }
+        Ok(Err(err)) => return Err(err.to_string()),
+        Err(_) => return Err(format!("no answer within {:?}", cfg.query_timeout)),
     };
 
     match shared.lock() {
@@ -349,9 +350,10 @@ async fn refresh(
             // A poisoned mutex means a callback panicked while holding it. The
             // sampler keeps running rather than propagating: the sample age
             // stops advancing, which is the same signal as any stalled refresh.
-            tracing::error!(error = %err, "queue metrics snapshot lock is poisoned");
+            return Err(err.to_string());
         }
     }
+    Ok(())
 }
 
 /// Query every table once.

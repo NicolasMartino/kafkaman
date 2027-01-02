@@ -13,6 +13,7 @@ mod ingest_failures;
 mod publish_and_consume;
 mod retry_dlq;
 mod run_ingester;
+mod storage_failures;
 mod topic_prefix;
 
 use std::collections::HashMap;
@@ -34,7 +35,7 @@ use kafkaman_test::{EnvelopeTestExt, Error as HarnessError, Harness, RdkafkaCons
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::message::{Header, Headers, Message, OwnedHeaders};
-use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;

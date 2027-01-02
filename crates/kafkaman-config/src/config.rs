@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 
 use crate::duration::parse_duration;
 use crate::{
-    ConfigError, ConfigErrors, ConfigSchema, DispatcherSection, ObservabilityConfig,
+    ConfigError, ConfigErrors, ConfigSchema, DispatcherSection, LoopsSection, ObservabilityConfig,
     ObservabilitySection, RecoveryConfig, RecoverySection, RelaySection, Result, RetentionSection,
     RetryConfig, RetrySection, TopicsSection,
 };
@@ -107,6 +107,11 @@ impl Config {
     /// exactly the behaviour that predates the section.
     pub fn dispatcher(&self) -> Result<DispatcherSection> {
         Ok(self.section("dispatcher")?.unwrap_or_default())
+    }
+
+    /// The `[loops]` section. Absent means every default.
+    pub fn loops(&self) -> Result<LoopsSection> {
+        Ok(self.section("loops")?.unwrap_or_default())
     }
 
     /// The `[recovery]` section, resolved and validated. Absent means every

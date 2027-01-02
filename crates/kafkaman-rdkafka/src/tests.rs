@@ -3,6 +3,7 @@ use rdkafka::message::{Header, OwnedHeaders, OwnedMessage};
 use rdkafka::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::error::holds_nul;
 use crate::ingest_record::{record_envelope, RecordHeaders};
 use crate::Error;
 
@@ -536,4 +537,38 @@ mod problem_types {
              an application owner can act on"
         );
     }
+}
+
+/// A text that spells the escape out, `\u0000`, holds a backslash and five
+/// characters, and Postgres stores it.
+#[test]
+fn only_a_record_that_holds_a_nul_is_said_to() {
+    let envelope = |name: &str, header: &str| {
+        let mut envelope = Envelope::new(ProductSnapshot {
+            product_id: "p-1".to_owned(),
+            name: name.to_owned(),
+        });
+        envelope
+            .headers
+            .insert("note".to_owned(), header.to_owned());
+        envelope
+    };
+    assert!(!holds_nul(&envelope("caf\u{e9} \\u0000", "plain")));
+    assert!(holds_nul(&envelope("a\0b", "plain")));
+    assert!(holds_nul(&envelope("plain", "a\0b")));
+}
+
+/// Postgres holds no NUL, and a quarantine row that cannot be written would stop
+/// the partition at the record it exists to get past.
+#[test]
+fn a_quarantine_record_holds_no_nul_but_in_its_bytes() {
+    let message = record(header("note", "a\0b"));
+    let failure = crate::ingest_record::ingest_failure_record::<ProductSnapshot, _>(
+        &message,
+        ProductSnapshot::TOPIC,
+        kafkaman_core::ReceivedIngestFailureKind::InvalidHeader,
+        "invalid value `a\0b`".to_owned(),
+    );
+    assert_eq!(failure.error, "invalid value `a\u{FFFD}b`");
+    assert_eq!(failure.headers, serde_json::json!({"note": ["a\u{FFFD}b"]}));
 }

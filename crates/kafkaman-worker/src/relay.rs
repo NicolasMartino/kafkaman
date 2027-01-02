@@ -1,14 +1,14 @@
 use kafkaman_core::InstrumentDb;
 use std::time::Instant;
 
-use kafkaman_core::{LifecycleSampler, MarkOutcome, RelayConfig, RelayStats};
+use kafkaman_core::{FailurePacing, LifecycleSampler, MarkOutcome, RelayConfig, RelayStats};
 use kafkaman_sqlx::{claim_batch, mark_publish_failed, mark_published, OutboxTable};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::metrics::RelayMetrics;
-use crate::run_loop::sleep_or_shutdown;
+use crate::run_loop::{sleep_or_shutdown, Trouble};
 use crate::{Publisher, Result};
 
 /// Claim one batch, publish it, and record what happened to each row.
@@ -207,7 +207,8 @@ async fn relay_once_inner<P: Publisher>(
 ///
 /// Returns `Err` only for a configuration that can never succeed. Transient
 /// per-cycle failures are logged and retried, because a database blip must not
-/// take the relay down.
+/// take the relay down. They are paced by [`FailurePacing::default`];
+/// [`run_paced`] takes another.
 ///
 /// Continues immediately whenever a cycle claimed rows, so a backlog drains at
 /// full speed rather than one batch per poll interval, and sleeps only when
@@ -219,6 +220,19 @@ pub async fn run<P: Publisher>(
     cfg: RelayConfig,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let pacing = FailurePacing::default();
+    run_paced(pool, publisher, table, cfg, pacing, shutdown).await
+}
+
+/// [`run`], with its waits between failed cycles set by `pacing`.
+pub async fn run_paced<P: Publisher>(
+    pool: PgPool,
+    publisher: P,
+    table: OutboxTable,
+    cfg: RelayConfig,
+    pacing: FailurePacing,
+    shutdown: CancellationToken,
+) -> Result<()> {
     // Validate once, up front. Previously the only validation happened inside
     // `relay_once`, so an invalid config produced an error every cycle and then
     // slept on the very `poll_interval` that had just been rejected — a zero
@@ -227,6 +241,8 @@ pub async fn run<P: Publisher>(
 
     let metrics = RelayMetrics::new(table.descriptor.message_type.as_str());
     let mut lifecycle = cfg.lifecycle.sampler();
+    let message_type = table.descriptor.message_type.as_str();
+    let mut trouble = Trouble::new("relay cycle", message_type, pacing, cfg.poll_interval);
 
     loop {
         // Checked before the cycle, not only after it. Without this a relay
@@ -238,7 +254,7 @@ pub async fn run<P: Publisher>(
             break;
         }
 
-        let claimed = match relay_once_inner(
+        let wait = match relay_once_inner(
             &pool,
             &publisher,
             &table,
@@ -250,7 +266,7 @@ pub async fn run<P: Publisher>(
         {
             Ok(stats) => {
                 metrics.relay_stats(&stats);
-                let claimed = stats.claimed;
+                trouble.succeeded();
                 if stats.claimed > 0 {
                     tracing::debug!(
                         claimed = stats.claimed,
@@ -260,24 +276,17 @@ pub async fn run<P: Publisher>(
                         missing = stats.missing,
                         "relay cycle complete"
                     );
+                    continue;
                 }
-                claimed
+                cfg.poll_interval
             }
             Err(err) => {
                 metrics.error();
-                tracing::error!(
-                    error = %err,
-                    "relay cycle failed; retrying after poll interval"
-                );
-                0
+                trouble.failed(&err)
             }
         };
 
-        if claimed > 0 {
-            continue;
-        }
-
-        if !sleep_or_shutdown(cfg.poll_interval, &shutdown).await {
+        if !sleep_or_shutdown(wait, &shutdown).await {
             break;
         }
     }

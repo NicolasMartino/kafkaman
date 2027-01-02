@@ -12,6 +12,12 @@ use crate::Result;
 pub(crate) type PostDurableWriteObserver =
     dyn Fn(IngestCommitEvent) -> Result<()> + Send + Sync + 'static;
 
+/// Observer invoked before the client is asked to go back to a record, with its
+/// partition and offset. `false` stands for the client's own refusal, which
+/// cannot be brought about from outside. It runs where the client is asked, so
+/// one that sleeps stands for a client that answers late.
+pub(crate) type SeekObserver = dyn Fn(i32, i64) -> bool + Send + Sync + 'static;
+
 /// What the ingest wrote, reported to a [`PostDurableWriteObserver`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]

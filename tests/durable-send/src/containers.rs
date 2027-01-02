@@ -69,6 +69,42 @@ pub async fn postgres_for_suite(suite: &str) -> TestResult<TestPostgres> {
     })
 }
 
+/// A PostgreSQL testcontainer a test stops and starts while clients use it.
+///
+/// Its host port is chosen before the container exists, like [`redpanda`]'s: a
+/// port Docker picks is picked again at every start, and the clients would come
+/// back to an address nobody listens on.
+pub async fn restartable_postgres() -> TestResult<(ContainerAsync<GenericImage>, String)> {
+    const ATTEMPTS: usize = 5;
+
+    let mut last_error: Option<crate::BoxError> = None;
+    for _ in 0..ATTEMPTS {
+        let host_port = available_host_port()?;
+        let started = GenericImage::new("postgres", "16-alpine")
+            .with_wait_for(WaitFor::message_on_stderr(
+                "database system is ready to accept connections",
+            ))
+            .with_label(CONTAINER_LABEL_PROJECT, CONTAINER_LABEL_PROJECT_VALUE)
+            .with_label(CONTAINER_LABEL_MANAGED_BY, CONTAINER_LABEL_MANAGED_BY_VALUE)
+            .with_label(CONTAINER_LABEL_SUITE, CONTAINER_LABEL_SUITE_VALUE)
+            .with_label(CONTAINER_LABEL_SERVICE, "postgres")
+            .with_env_var("POSTGRES_PASSWORD", "postgres")
+            .with_env_var("POSTGRES_DB", "postgres")
+            .with_mapped_port(host_port, 5432.tcp())
+            .start()
+            .await;
+        match started {
+            Ok(container) => {
+                let url = format!("postgres://postgres:postgres@127.0.0.1:{host_port}/postgres");
+                return Ok((container, url));
+            }
+            Err(err) => last_error = Some(err.into()),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| "postgres did not start".into()))
+}
+
 /// Start Redpanda on a host port chosen before the container exists.
 ///
 /// The port has to be known in advance because `--advertise-kafka-addr` is baked
